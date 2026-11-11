@@ -1,0 +1,5 @@
+.pio/
+__pycache__/
+.vscode/
+secrets.h
+README.md.txt
