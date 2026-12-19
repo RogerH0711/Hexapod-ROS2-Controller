@@ -3,3 +3,5 @@ __pycache__/
 .vscode/
 secrets.h
 README.md.txt
+hv_chase/chase_*.csv
+hv_chase/chase_start.jpg
