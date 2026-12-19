@@ -1,0 +1,370 @@
+"""HexaVision ball chase on PYNQ-Z2: camera -> PL (vision_core) -> W commands to the ESP32.
+
+ROG Eye S (YUYV 640x360) -> pl_driver.VisionCore (PR #14 hexavision.bit)
+-> axi_uartlite_0 (0x42C00000, Pmod A Pin3, one-wire half duplex, 115200) -> hexapod_fw.
+The ESP32 must run hexapod_fw with the PYNQ link (pynq_link.cpp): PING / W <vx> <w> / STOP / STATS.
+
+Run on the board (Jupyter Terminal):
+    source /etc/profile.d/pynq_venv.sh
+    cd <this folder>
+    python3 hv_chase.py              # DRY RUN: camera + PING only, prints the W it WOULD send
+    python3 hv_chase.py --go         # really sends W (robot must be standing; web page "站立")
+    python3 hv_chase.py --go --no-search   # never turn on the spot when the ball is lost
+Ctrl+C sends STOP. If this script dies, the ESP32 watchdog stops walking after 500 ms anyway.
+Every tick is written to chase_<time>.csv in this folder.
+"""
+import argparse, csv, glob, os, shutil, signal, subprocess, sys, time
+from collections import deque
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+os.chdir(HERE)
+sys.path.insert(0, HERE)
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--go", action="store_true", help="really send W commands (default: dry run)")
+ap.add_argument("--dev", default=None)
+ap.add_argument("--exposure", type=int, default=156)
+ap.add_argument("--wb", type=int, default=6000)
+ap.add_argument("--h", type=int, nargs=2, default=[105, 120])
+ap.add_argument("--s", type=int, nargs=2, default=[160, 255])
+ap.add_argument("--v", type=int, nargs=2, default=[25, 255])
+ap.add_argument("--period", type=float, default=0.2, help="seconds between W commands (watchdog is 0.5)")
+ap.add_argument("--stop-w", type=int, default=200, help="bbox width at which we stop walking forward")
+ap.add_argument("--stop-hyst", type=int, default=25, help="once arrived, start walking again only when bbox width < stop_w - this")
+ap.add_argument("--min-w", type=int, default=35, help="bbox width needed to count as the ball")
+ap.add_argument("--min-n", type=int, default=1000, help="... or this many pixels")
+ap.add_argument("--min-fill", type=float, default=0.35, help="pixels / bbox area; a ball is ~0.6-0.78, scattered noise is far lower")
+ap.add_argument("--vx", type=float, default=0.8, help="forward speed when the ball is far (0..1); hip swing = vx * 40 deg total")
+ap.add_argument("--vx-min", type=float, default=0.4, help="never chase slower than this: below ~0.3 the hips barely move (walks on the spot)")
+ap.add_argument("--kp", type=float, default=0.8, help="turn gain: w = kp * (cx-320)/320")
+ap.add_argument("--wmax", type=float, default=0.6, help="max turn rate")
+ap.add_argument("--dead", type=float, default=0.08, help="no turning inside this |error|")
+ap.add_argument("--turn-first", type=float, default=0.45, help="|error| above this: turn in place, no forward")
+ap.add_argument("--no-search", action="store_true", help="ball lost: just W 0 0")
+ap.add_argument("--search-w", type=float, default=0.25, help="turn rate while searching")
+ap.add_argument("--search-after", type=float, default=1.5, help="seconds lost before searching")
+ap.add_argument("--search-max", type=float, default=10.0, help="give up searching after this many seconds")
+ap.add_argument("--flip-turn", action="store_true", help="swap left/right if the robot turns away")
+ap.add_argument("--max-sec", type=float, default=0, help="stop after this many seconds (0 = until Ctrl+C)")
+ap.add_argument("--kick", action="store_true", help="when arrived and centred, charge forward to push the ball, then chase again")
+ap.add_argument("--kick-vx", type=float, default=1.0, help="forward speed of the charge")
+ap.add_argument("--kick-push", type=float, default=2.5, help="keep charging this long after the ball disappears under the camera")
+ap.add_argument("--kick-max", type=float, default=10.0, help="longest a charge may last")
+ap.add_argument("--kick-back", type=float, default=2.0, help="after the charge, walk backwards this long (stops early once the ball is seen)")
+ap.add_argument("--kick-back-vx", type=float, default=0.6, help="backwards speed")
+ap.add_argument("--kick-aim", type=float, default=0.15, help="|cx error| (0..1) that counts as centred")
+ap.add_argument("--kick-hold", type=float, default=0.6, help="must stay arrived and centred this long before kicking")
+ap.add_argument("--kick-cool", type=float, default=2.0, help="no new kick for this long after one")
+A = ap.parse_args()
+THRESH = dict(h=tuple(A.h), s=tuple(A.s), v=tuple(A.v))
+W, H = 640, 360
+
+import numpy as np
+import cv2
+from pynq import Overlay, allocate, Clocks
+import pl_driver as D
+
+
+def sh(cmd):
+    try:
+        return subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=10).stdout.strip()
+    except Exception as e:
+        return f"({e})"
+
+
+# ------------------------------------------------------------------ overlay (once, for both IPs)
+ol = Overlay(os.path.join(HERE, "hexavision.bit"))
+Clocks.fclk0_mhz = 100.0                    # this board leaves FCLK0 at 62.5 MHz
+print(f"FCLK0 = {Clocks.fclk0_mhz:.3f} MHz")
+if abs(Clocks.fclk0_mhz - 100) > 1:
+    sys.exit("FCLK0 is not 100 MHz, stop")
+core = D.VisionCore(ol.vision_core_0, ol.axi_dma_0, allocate, thresh=THRESH)
+uart = ol.axi_uartlite_0
+print("UART Lite at", hex(ol.ip_dict.get("axi_uartlite_0", {}).get("phys_addr", 0)))
+
+# ------------------------------------------------------------------ UART link (same as esp32_echo_test.py)
+RX_FIFO, TX_FIFO, STAT, CTRL = 0x0, 0x4, 0x8, 0xC
+RX_VALID, TX_FULL = 1 << 0, 1 << 3
+
+
+def read_until(n_or_newline, timeout):
+    buf, t_end = bytearray(), time.time() + timeout
+    while time.time() < t_end:
+        if uart.read(STAT) & RX_VALID:
+            b = uart.read(RX_FIFO) & 0xFF
+            buf.append(b)
+            if n_or_newline is None and b == 0x0A:
+                break
+            if isinstance(n_or_newline, int) and len(buf) >= n_or_newline:
+                break
+    return bytes(buf)
+
+
+def flush_rx():
+    uart.write(CTRL, 0b11)                  # reset FIFOs
+    read_until(10_000, 0.05)
+
+
+def transact(line, timeout=0.3):
+    """Send one line, swallow our own echo, return (echo_ok, reply)."""
+    data = (line + "\n").encode()
+    echo, i, t_end = bytearray(), 0, time.time() + timeout
+    while len(echo) < len(data) and time.time() < t_end:
+        st = uart.read(STAT)
+        if st & RX_VALID:
+            echo.append(uart.read(RX_FIFO) & 0xFF)
+        elif i < len(data) and not st & TX_FULL:
+            uart.write(TX_FIFO, data[i])
+            i += 1
+    reply = read_until(None, timeout)
+    return bytes(echo) == data, reply.decode("utf-8", errors="replace").strip()
+
+
+flush_rx()
+for k in range(5):
+    ok, rep = transact("PING")
+    print(f"PING -> {rep!r} (echo_ok={ok})")
+    if rep == "PONG":
+        break
+    flush_rx()
+    time.sleep(0.2)
+else:
+    sys.exit("no PONG: is hexapod_fw (with pynq_link) on the ESP32, HAT switch on ESP32, "
+             "wire Pmod A Pin3 <-> HAT Pin10 and GND? (USB console: 'link on')")
+print("ESP32:", transact("STATS")[1])
+
+# ------------------------------------------------------------------ camera
+devs = sorted(glob.glob("/dev/video*"), key=lambda p: int(p.replace("/dev/video", "") or 0))
+HAVE_V4L2CTL = shutil.which("v4l2-ctl") is not None
+
+
+def open_cam(dev):
+    cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
+    if not cap.isOpened():
+        return None
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, W)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, H)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"YUYV"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, W)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, H)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    ok, f = cap.read()
+    if not ok or f is None:
+        cap.release()
+        return None
+    return cap
+
+
+def apply_controls(cap, dev):
+    cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)
+    cap.set(cv2.CAP_PROP_EXPOSURE, A.exposure)
+    cap.set(cv2.CAP_PROP_AUTO_WB, 0)
+    cap.set(cv2.CAP_PROP_WB_TEMPERATURE, A.wb)
+    if HAVE_V4L2CTL:
+        sh(f"v4l2-ctl -d {dev} -c auto_exposure=1 -c exposure_auto=1")
+        sh(f"v4l2-ctl -d {dev} -c exposure_time_absolute={A.exposure} -c exposure_absolute={A.exposure}")
+        sh(f"v4l2-ctl -d {dev} -c white_balance_automatic=0 -c white_balance_temperature_auto=0")
+        sh(f"v4l2-ctl -d {dev} -c white_balance_temperature={A.wb}")
+
+
+cap = dev = None
+for d in ([A.dev] if A.dev else devs):
+    cap = open_cam(d)
+    if cap:
+        dev = d
+        break
+if cap is None:
+    sys.exit("no camera gives frames (another script still running? kill it first)")
+apply_controls(cap, dev)
+for _ in range(15):
+    cap.read()
+apply_controls(cap, dev)                  # some UVC cams reset controls when streaming starts
+for _ in range(5):
+    cap.read()
+print(f"camera {dev}: {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))}")
+
+
+def grab():
+    ok, f = cap.read()
+    if not ok or f is None:
+        raise RuntimeError("camera read failed")
+    if f.shape[:2] != (H, W):
+        f = cv2.resize(f, (W, H), interpolation=cv2.INTER_AREA)
+    return f
+
+
+# ------------------------------------------------------------------ control
+def clamp(x, lo, hi):
+    return max(lo, min(hi, x))
+
+
+hist = deque(maxlen=3)                    # last 3 detections: (cx, bbox_w, n, ymax)
+last_seen_t, last_side = 0.0, 1.0
+prev = None                               # (cx, n) of the previous frame
+was_arrived = False
+last_err = 0.0
+
+
+def fill(r):
+    if not r.has_target:
+        return 0.0
+    return r.n / float((r.xmax - r.xmin + 1) * (r.ymax - r.ymin + 1))
+
+
+def decide(r, now):
+    """Return (vx, w, state) from one FrameResult."""
+    global last_seen_t, last_side, prev
+    bw = r.xmax - r.xmin + 1 if r.has_target else 0
+    seen = r.has_target and fill(r) >= A.min_fill and (bw >= A.min_w or r.n >= A.min_n)
+    if seen:
+        hist.append((r.cx, bw, r.n, r.ymax))
+        last_seen_t = now
+    elif r.has_target and (ref := hist[-1][::2] if hist else (prev if r.n >= A.min_n else None)) \
+            and 0.7 * ref[1] <= r.n <= 1.4 * ref[1] and abs(r.cx - ref[0]) < 60:
+        # A few stray pixels (often in the top rows) stretch the bbox, so fill drops, but the
+        # centroid is still the ball's. Same pixel count and nearly the same cx as the last
+        # frame we kept (or, with nothing kept yet, as the previous frame and n >= min_n)
+        # -> keep the ball: use this cx, and estimate the width from the pixel count
+        # (ball blob measured n ~= 0.75 * w^2), so the distance still updates.
+        hist.append((r.cx, int((r.n / 0.75) ** 0.5), r.n, r.ymax))
+        last_seen_t = now
+    elif hist and now - last_seen_t > 0.4:
+        hist.clear()                      # stale: do not steer on old frames
+    prev = (r.cx, r.n) if r.has_target else None
+
+    if not hist:
+        lost = now - last_seen_t if last_seen_t else 1e9
+        if A.no_search or lost < A.search_after or lost > A.search_after + A.search_max:
+            return 0.0, 0.0, "lost"
+        return 0.0, A.search_w * last_side, "search"
+
+    cx = float(np.median([h[0] for h in hist]))
+    bw_med = float(np.median([h[1] for h in hist]))
+    err = (cx - W / 2) / (W / 2)                    # -1 (left) .. +1 (right)
+    if A.flip_turn:
+        err = -err
+    global last_err, was_arrived
+    last_err = err
+    last_side = 1.0 if err >= 0 else -1.0
+    w = 0.0 if abs(err) < A.dead else clamp(A.kp * err, -A.wmax, A.wmax)
+
+    stop_at = A.stop_w - A.stop_hyst if was_arrived else A.stop_w   # hysteresis: no chase/arrived flicker
+    edge_at = H - 1 - (15 if was_arrived else 0)    # same idea for "touches the bottom row"
+    near_edge = max(h[3] for h in hist) >= edge_at  # very close (also a sliver leaving the bottom)
+    was_arrived = bw_med >= stop_at or near_edge
+    if was_arrived:
+        return 0.0, w, "arrived"
+    if abs(err) > A.turn_first:
+        return 0.0, w, "turn"
+    # slow down as the ball grows: vx at min_w, down to vx_min near stop_w
+    k = clamp((A.stop_w - bw_med) / max(1, A.stop_w - A.min_w), 0.0, 1.0)
+    return A.vx_min + (A.vx - A.vx_min) * k, w, "chase"
+
+
+kick_state, kick_t, aim_since, kick_gone_t = "", 0.0, None, None
+
+
+def kick_filter(vx, w, state, now, r):
+    """--kick: arrived + centred for kick_hold s -> charge at kick_vx until the ball has
+    gone under the camera (bottom edge, then gone), push kick_push s more, then back up
+    kick_back s so the ball comes back into view, then cool down."""
+    global kick_state, kick_t, aim_since, kick_gone_t
+    seen = r.has_target and r.n >= 300
+    if kick_state == "kick" and now - kick_t >= A.kick_max:
+        # ball still at our feet -> no need to back up, just pause and aim again
+        kick_state, kick_t = ("cool" if seen else "back"), now
+    if kick_state == "kick":
+        if seen and state in ("chase", "turn") and now - kick_t > 1.0:
+            kick_state, kick_t = "cool", now          # ball rolled away ahead: just chase it
+            return vx, w, state
+        if seen:
+            kick_gone_t = None
+            # steer a little while the ball is still visible
+            return A.kick_vx, (w if abs(last_err) > A.dead else 0.0), "KICK"
+        if kick_gone_t is None:
+            kick_gone_t = now
+        if now - kick_gone_t < A.kick_push:
+            return A.kick_vx, 0.0, "KICK"
+        kick_state, kick_t = "back", now
+    if kick_state == "back":
+        if now - kick_t < A.kick_back and not (seen and state != "arrived"):
+            return -A.kick_back_vx, 0.0, "BACK"
+        kick_state, kick_t = "cool", now
+    if kick_state == "cool" and now - kick_t >= A.kick_cool:
+        kick_state = ""
+    if kick_state == "" and state == "arrived" and abs(last_err) <= A.kick_aim:
+        if aim_since is None:
+            aim_since = now
+        elif now - aim_since >= A.kick_hold:
+            kick_state, kick_t, aim_since, kick_gone_t = "kick", now, None, None
+            return A.kick_vx, 0.0, "KICK"
+        return 0.0, w, "aim"
+    aim_since = None
+    return vx, w, state
+
+
+running = True
+
+
+def on_sigint(sig, frm):
+    global running
+    running = False
+
+
+signal.signal(signal.SIGINT, on_sigint)
+
+out = open(os.path.join(HERE, time.strftime("chase_%m%d_%H%M%S.csv")), "w", newline="")
+wr = csv.writer(out)
+wr.writerow(["t", "found", "n", "cx", "bbox_w", "ymin", "ymax", "fill", "state", "vx", "w", "sent", "reply", "frame_ms"])
+
+print("=" * 60)
+print("GO: sending W every %.0f ms" % (A.period * 1e3) if A.go else "DRY RUN: nothing moves (add --go)")
+print("Ctrl+C to stop")
+t0 = last_send = time.time()
+n_frames = n_err = 0
+last_reply = ""
+try:
+    while running:
+        tf = time.time()
+        f = grab()
+        r = core.process(f)
+        now = time.time()
+        n_frames += 1
+        if n_frames == 1:                 # first frame with its bbox, to see what the PL found
+            snap = f.copy()
+            if r.has_target:
+                cv2.rectangle(snap, (r.xmin, r.ymin), (r.xmax, r.ymax), (0, 0, 255), 2)
+            cv2.imwrite(os.path.join(HERE, "chase_start.jpg"), snap)
+        vx, w, state = decide(r, now)
+        if A.kick:
+            vx, w, state = kick_filter(vx, w, state, now, r)
+        sent, reply = "", ""
+        if now - last_send >= A.period:
+            last_send = now
+            sent = f"W {vx:.2f} {w:.2f}"
+            if A.go:
+                ok, reply = transact(sent)
+                if not reply.startswith("OK"):
+                    n_err += 1
+                if reply != last_reply and not reply.startswith("OK"):
+                    print("  ESP32:", reply or "(no reply)")
+                last_reply = reply
+            bw = r.xmax - r.xmin + 1 if r.has_target else 0
+            print(f"{now - t0:6.1f}s {state:7s} n={r.n:6d} cx={r.cx if r.has_target else '-':>4} "
+                  f"w={bw:3d} y={r.ymin:3d}-{r.ymax:3d} fill={fill(r):.2f} -> {sent:16s} {reply}")
+        wr.writerow([f"{now - t0:.3f}", int(r.has_target), r.n, r.cx, r.xmax - r.xmin + 1 if r.has_target else 0,
+                     r.ymin, r.ymax, f"{fill(r):.3f}", state, f"{vx:.2f}", f"{w:.2f}", sent, reply, f"{(now - tf) * 1e3:.0f}"])
+        if A.max_sec and now - t0 > A.max_sec:
+            break
+finally:
+    if A.go:
+        for _ in range(3):
+            ok, rep = transact("STOP")
+            if rep.startswith("OK"):
+                break
+        print("STOP ->", rep)
+        print("ESP32:", transact("STATS")[1])
+    cap.release()
+    out.close()
+    dt = time.time() - t0
+    print(f"{n_frames} frames in {dt:.1f}s ({n_frames / max(dt, 1e-6):.1f} fps), {n_err} non-OK replies")
