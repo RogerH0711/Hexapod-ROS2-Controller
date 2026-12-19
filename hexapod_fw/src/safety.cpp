@@ -12,6 +12,8 @@ const int MAX_MISSES = 3;  // 連續幾次沒回應才警告
 
 uint8_t g_temp[NUM_JOINTS];
 uint16_t g_vin[NUM_JOINTS];
+int16_t g_pos[NUM_JOINTS];
+bool g_posOk[NUM_JOINTS];  // 最近一次有讀到位置
 uint8_t g_miss[NUM_JOINTS];
 bool g_warned[NUM_JOINTS];
 bool g_locked = false;
@@ -63,6 +65,7 @@ void sample(int j) {
   uint8_t id = joint(j).id;
   uint8_t t;
   if (!bus::readTemp(id, t)) {
+    g_posOk[j] = false;
     if (++g_miss[j] == MAX_MISSES) Serial.printf("\n[警告] ID %u 連續 %d 次沒回應\n", id, MAX_MISSES);
     return;
   }
@@ -70,6 +73,7 @@ void sample(int j) {
   g_temp[j] = t;
   uint16_t mv;
   if (bus::readVin(id, mv)) g_vin[j] = mv;
+  g_posOk[j] = bus::readPos(id, g_pos[j]);  // 給網頁顯示，卸力時被手轉動也看得到
 
   if (t >= g_warnT && !g_warned[j]) {
     Serial.printf("\n[警告] ID %u 溫度 %u°C\n", id, t);
@@ -121,6 +125,12 @@ String lockMessage() {
   if (g_locked)
     return "過熱鎖定中（最高 " + String(maxTemp()) + "°C），等降到 " + String(g_warnT - 5) + "°C 以下";
   return "";
+}
+
+bool pos(int j, int16_t &p) {
+  if (j < 0 || j >= NUM_JOINTS || !g_posOk[j]) return false;
+  p = g_pos[j];
+  return true;
 }
 
 float batteryV() { return g_batMv / 1000; }

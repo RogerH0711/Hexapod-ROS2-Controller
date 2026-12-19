@@ -10,7 +10,10 @@ using ActionFn = String (*)(const String &cmd);
 // walk：走路速度指令（vx 前進、vy 右移、w 右轉，各 -1..1），網頁按住按鈕時每 200ms 送一次
 using WalkFn = String (*)(float vx, float vy, float w, bool fromWeb);
 
-void begin(ActionFn action, WalkFn walk);
+// joint：單獨調一個關節（leg 1..6，hip = false 是抬腿，deg 是目標角度）
+using JointFn = String (*)(int leg, bool hip, float deg);
+
+void begin(ActionFn action, WalkFn walk, JointFn joint);
 void update();  // 在 loop() 裡一直呼叫
 
 }  // namespace web
