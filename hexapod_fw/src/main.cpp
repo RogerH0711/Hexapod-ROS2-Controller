@@ -10,6 +10,7 @@
 #include "web.h"
 #include "gait.h"
 #include "show.h"
+#include "pynq_link.h"
 
 const uint32_t DEFAULT_MS = 2000;
 // HAT (A) 的 BOOT 鍵接 GPIO0（原理圖），按下為 LOW。開機時按著會進燒錄模式，所以只在開機後讀。
@@ -32,8 +33,10 @@ void printHelp() {
       "  tlimit [警告 趴下]          讀／暫時改溫度門檻（測試用，重開機恢復 60/65）\n"
       "  all <lift> <hip> [ms]         6 隻腳一起平滑移到同一個角度（預設 2000ms）\n"
       "  leg <n> <lift> <hip> [ms]     只動第 n 隻腳（1..6），要先用 all 上力\n"
+      "  joint <n> <lift|hip> <deg>    只動第 n 隻腳的一個關節（走路範圍內；卸力中會在原位上力）\n"
       "  sync                          等目前的動作做完才回提示字元\n"
       "  stop                          停在目前位置（仍上力）\n"
+      "  link [on|off]                 PYNQ 指令通道（GPIO1）；開著時 USB 看不到輸出，off 恢復\n"
       "  settle                        把目標改成實際位置（站著時減少硬推發熱）\n"
       "  walk [vx vy w]                走路：前進／右移／右轉，各 -1..1；0 0 0 = 收步停下；不帶參數看狀態\n"
       "  gperiod [ms]                  讀／暫時改步態週期（600..6000，預設 1000，重開機恢復）\n"
@@ -45,22 +48,23 @@ void printHelp() {
 
 void printStatus() {
   for (int i = 0; i < NUM_LEGS; i++) {
-    Serial.printf("腳 %d:", i + 1);
+    Serial.printf("第 %d 隻腳:", i + 1);
     for (const JointCfg *c : {&LIFT[i], &HIP[i]}) {
       int16_t pos;
       uint8_t t;
       uint16_t mv;
       if (!bus::readPos(c->id, pos)) {
-        Serial.printf("  %s ID %u 無回應", c == &LIFT[i] ? "lift" : "hip", c->id);
+        Serial.printf("  %s ID %u 無回應", c == &LIFT[i] ? "抬腿" : "髖", c->id);
         continue;
       }
-      Serial.printf("  %s ID %u pos=%d (%.1f°)", c == &LIFT[i] ? "lift" : "hip", c->id, pos,
+      Serial.printf("  %s ID %u pos=%d (%+.1f°)", c == &LIFT[i] ? "抬腿" : "髖", c->id, pos,
                     (pos - 500) * c->sign * DEG_PER_UNIT);
       if (bus::readTemp(c->id, t)) Serial.printf(" %u°C", t);
       if (bus::readVin(c->id, mv)) Serial.printf(" %.2fV", mv / 1000.0f);
     }
     Serial.println();
   }
+  Serial.println("角度：抬腿 + = 往上；髖 + = 從上往下看順時針");
   Serial.printf("狀態：%s%s\n", motion::engaged() ? "上力" : "卸力", motion::busy() ? "，移動中" : "");
 }
 
@@ -102,6 +106,21 @@ String poseAction(const String &cmd) {
   }
   if (!ok) return msg;
   return msg.length() ? String(what) + "（" + msg + "）" : String(what);
+}
+
+// USB 指令和網頁共用：單獨調一個關節。leg 1..6，hip = false 是抬腿；走路、表演、姿勢動作中不行
+String jointAction(int leg, bool hip, float deg) {
+  if (leg < 1 || leg > NUM_LEGS) return "腳的編號要 1..6";
+  if (safety::locked()) return safety::lockMessage() + "；可以趴下、收納或卸力";
+  if (gait::walking()) return "走路中，先放開搖桿、等停下來再調";
+  if (show::busy()) return "表演中，等做完再調";
+  // 只擋姿勢流程（站立、趴下…）。單純的插值移動（例如上一次單顆調整還沒到位）可以直接改目標：
+  // motion::start 會從目前的中間點平滑接過去，網頁按住 ±5° 連續調整時靠這個
+  if (pose::busy()) return "姿勢動作中，等做完再調";
+  pose::cancel();
+  String msg;
+  motion::moveJoint((hip ? NUM_LEGS : 0) + leg - 1, deg, msg);
+  return msg;
 }
 
 // USB 指令和網頁共用：vx 前進、vy 右移、w 右轉，各 -1..1；全 0 = 收步停下
@@ -150,6 +169,7 @@ void tick() {
   safety::update();
   pollButton();
   web::update();
+  pynq::update();
 }
 
 void handleLine(char *line) {
@@ -159,6 +179,19 @@ void handleLine(char *line) {
   if (argc == 0) return;
   String cmd(argv[0]);
 
+  if (cmd == "link") {
+    if (argc >= 2) pynq::setEnabled(!strcmp(argv[1], "on"));
+    pynq::print();
+    return;
+  }
+  if (cmd == "joint") {
+    if (argc < 4 || (strcmp(argv[2], "lift") && strcmp(argv[2], "hip"))) {
+      Serial.println("用法：joint <腳 1..6> <lift|hip> <角度>");
+      return;
+    }
+    Serial.println(jointAction(atoi(argv[1]), !strcmp(argv[2], "hip"), atof(argv[3])));
+    return;
+  }
   if ((cmd == "all" || cmd == "leg") && safety::locked()) {
     Serial.printf("%s；可以用 sit / stow / relax\n", safety::lockMessage().c_str());
     return;
@@ -257,7 +290,8 @@ void setup() {
   Serial.println("\n六足主韌體（里程碑 5：步態）");
   printHelp();
   gait::begin();
-  web::begin(poseAction, walkAction);
+  web::begin(poseAction, walkAction, jointAction);
+  pynq::begin(walkAction);  // 最後才接，開機訊息在 USB 還看得到
   Serial.print("> ");
 }
 
