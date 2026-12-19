@@ -25,6 +25,12 @@ void stop();   // 停在目前的中間點（仍上力）
 // 把目標改成實際位置。站著時腳尖被摩擦力卡住、推不到目標，舵機會一直出力發熱（2026-11-05 實測）
 bool settle(String &msg);
 void relax();  // 12 顆全部卸力
+// 單獨調一個關節（j：0..5 = 第 1..6 隻腳的抬腿、6..11 = 髖），其他 11 顆維持原位。
+// 角度夾在走路範圍內（髖 ±43° 不會撞到隔壁腳）；卸力中呼叫會讓 12 顆在目前位置上力。
+bool moveJoint(int j, float deg, String &msg);
+const JointCfg &joint(int j);  // 關節順序同上
+String jointLabel(int j);      // 「第 1 隻腳的髖（ID 2）」
+float posToDeg(const JointCfg &c, float pos);
 // 讀實際位置和目標比對，差超過 maxErr 單位的印出來（可能被東西擋住），回傳有幾顆
 int reportLag(int maxErr);
 bool engaged();  // 是否上力中（有在控制）
