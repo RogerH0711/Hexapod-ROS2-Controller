@@ -10,6 +10,7 @@
 #include "web.h"
 #include "gait.h"
 #include "show.h"
+#include "pynq_link.h"
 
 const uint32_t DEFAULT_MS = 2000;
 // HAT (A) 的 BOOT 鍵接 GPIO0（原理圖），按下為 LOW。開機時按著會進燒錄模式，所以只在開機後讀。
@@ -35,6 +36,7 @@ void printHelp() {
       "  joint <n> <lift|hip> <deg>    只動第 n 隻腳的一個關節（走路範圍內；卸力中會在原位上力）\n"
       "  sync                          等目前的動作做完才回提示字元\n"
       "  stop                          停在目前位置（仍上力）\n"
+      "  link [on|off]                 PYNQ 指令通道（GPIO1）；開著時 USB 看不到輸出，off 恢復\n"
       "  settle                        把目標改成實際位置（站著時減少硬推發熱）\n"
       "  walk [vx vy w]                走路：前進／右移／右轉，各 -1..1；0 0 0 = 收步停下；不帶參數看狀態\n"
       "  gperiod [ms]                  讀／暫時改步態週期（600..6000，預設 1000，重開機恢復）\n"
@@ -167,6 +169,7 @@ void tick() {
   safety::update();
   pollButton();
   web::update();
+  pynq::update();
 }
 
 void handleLine(char *line) {
@@ -176,6 +179,11 @@ void handleLine(char *line) {
   if (argc == 0) return;
   String cmd(argv[0]);
 
+  if (cmd == "link") {
+    if (argc >= 2) pynq::setEnabled(!strcmp(argv[1], "on"));
+    pynq::print();
+    return;
+  }
   if (cmd == "joint") {
     if (argc < 4 || (strcmp(argv[2], "lift") && strcmp(argv[2], "hip"))) {
       Serial.println("用法：joint <腳 1..6> <lift|hip> <角度>");
@@ -283,6 +291,7 @@ void setup() {
   printHelp();
   gait::begin();
   web::begin(poseAction, walkAction, jointAction);
+  pynq::begin(walkAction);  // 最後才接，開機訊息在 USB 還看得到
   Serial.print("> ");
 }
 
