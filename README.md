@@ -113,7 +113,8 @@ legacy/              v1 的 ROS 2 步態控制程式
 | `kick L\|R` / `kickcfg [aim wind strike ms]` | 前腳踢球、調踢球參數 |
 | `link on\|off` | 開關 PYNQ 指令通道（開著時 USB 看不到輸出） |
 | `tlimit [警告 趴下]` | 暫時調整溫度門檻（重開機恢復 60/65） |
-| `gtrim yaw heading` | 直線修正，存在 NVS。**換一塊 HAT 之後要重新設定** |
+| `gear normal` / `gear fast` | 速度檔（= 網頁「一般／快」）：週期 1000／800 ms、擺動 40／45°、各自的直線修正整組切換；檔位存在 NVS |
+| `gtrim yaw heading` | 目前這一檔的直線修正，兩檔分開存在 NVS（出廠值：一般 0.12 / -9°、快 0.15 / -9°，12/22 磁磚實測）。**換一塊 HAT 之後要重新設定** |
 
 也可以用電腦端的工具一次送多個指令：
 `python hexapod_servo_test/host/bus.py "stand" "sync" "status"`

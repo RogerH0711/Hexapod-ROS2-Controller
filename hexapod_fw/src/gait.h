@@ -17,12 +17,23 @@ const float LIFT = 30;     // 擺動期抬腿多少（度），從站姿往上
 const float PERIOD_MS = 1000;  // 預設週期（兩組各擺動一次）。實測 1.2→1.0s 步長不變、快 25%；
                                // 1.0 以下步長開始變短（0.8s：步長 4.3cm、5.4cm/s，使用者看過可以）
 const float FAST_PERIOD_MS = 800;  // 網頁「快」檔
-void setPeriod(float ms);     // 暫時改週期（觀察／調參用，重開機恢復）
+// 速度檔：每一檔一整組（週期、支撐期擺動、直線修正）。網頁「一般／快」、USB `gear` 切換，
+// 走路中也可以切。目前的檔位和每一檔的直線修正存 NVS（重開機保留）。
+// 直線修正的出廠值 = 2026-12-22 晚上磁磚上實測走直的值。
+const int GEAR_NORMAL = 0, GEAR_FAST = 1;
+const float GEAR_PERIOD_MS[2] = {PERIOD_MS, FAST_PERIOD_MS};
+const float GEAR_STROKE[2] = {40, 45};
+const float GEAR_TRIM_DEFAULT[2] = {0.12f, 0.15f};
+const float GEAR_HEADING_DEFAULT[2] = {-9, -9};
+void setGear(int g);          // 套用那一檔的週期、擺動、直線修正，並記住檔位
+int gear();
+const char *gearName(int g);  // "一般" / "快"
+void setPeriod(float ms);     // 暫時改週期（觀察／調參用，重開機恢復；換檔會蓋掉）
 float period();
-void setStroke(float deg);   // 暫時改支撐期總擺動量（10..50 度，重開機恢復 STROKE）
+void setStroke(float deg);   // 暫時改支撐期總擺動量（10..50 度，重開機或換檔恢復該檔的值）
 float stroke();
 void begin();                 // 開機時呼叫：從 NVS 讀回直線修正
-// 直線修正，存在 NVS（重開機保留）：
+// 直線修正，目前這一檔的，存在 NVS（重開機保留，兩檔分開）：
 //   yaw     前進時疊加 yaw × vx 的轉向（負 = 往左修），範圍 ±0.5
 //   heading 平移方向轉幾度（負 = 往左修），範圍 ±45°，修正側滑
 void setTrim(float yaw, float heading);

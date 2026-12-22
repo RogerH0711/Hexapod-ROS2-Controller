@@ -75,7 +75,7 @@ String walk(float vx, float w) {
 // T 0：整體狀態；T 1 / T 2：第 1–3 / 4–6 隻腳。分三段是因為 PYNQ 的 UART Lite 接收 FIFO 只有
 // 16 bytes、Python 輪詢讀，一行越短越不怕漏字；每段約 70 字元（115200 下約 6 ms）。
 // 只讀 safety 背景監控已經存好的值，不佔總線。
-//   T0 eng=1 mode=IDLE lock=- bat=11.08 pct=29 max=40 warn=60 sit=65
+//   T0 eng=1 mode=IDLE lock=- bat=11.08 pct=29 max=40 warn=60 sit=65 gear=N   （gear：N 一般、F 快）
 //   T1 1:-90.0:40 2:-0.2:35 4:-85.0:41 3:0.0:36 5:... 6:...   （ID:角度:溫度，抬腿、髖交替；沒讀到是 -）
 String telemetry(int part) {
   if (part == 0) {
@@ -85,7 +85,7 @@ String telemetry(int part) {
     safety::thresholds(warn, sit);
     return String("T0 eng=") + (motion::engaged() ? 1 : 0) + " mode=" + mode + " lock=" + lock +
            " bat=" + String(safety::batteryV(), 2) + " pct=" + safety::batteryPct() + " max=" + safety::maxTemp() +
-           " warn=" + warn + " sit=" + sit;
+           " warn=" + warn + " sit=" + sit + " gear=" + (gait::gear() == gait::GEAR_FAST ? "F" : "N");
   }
   String r = "T" + String(part);
   for (int leg = (part - 1) * 3; leg < part * 3; leg++) {

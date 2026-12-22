@@ -617,7 +617,8 @@ def status_panel(now):
     else:
         cv2.putText(p, "ESP32 status" if t0 else "ESP32 status: -", (8, 24), fnt, 0.6, white, 1)
     eng = {"1": "ON", "0": "OFF"}.get(t0.get("eng"), "-")
-    cv2.putText(p, f"load {eng}   mode {t0.get('mode', '-')}   lock {t0.get('lock', '-')}", (8, 56), fnt, 0.45, white, 1)
+    gear = {"N": "normal", "F": "fast"}.get(t0.get("gear"), "-")
+    cv2.putText(p, f"load {eng}  mode {t0.get('mode', '-')}  gear {gear}  lock {t0.get('lock', '-')}", (8, 56), fnt, 0.45, white, 1)
     bat = t0.get("bat", "-")
     try:
         batv = float(bat)

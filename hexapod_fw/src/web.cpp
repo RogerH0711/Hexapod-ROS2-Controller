@@ -239,7 +239,7 @@ void handleStatus() {
   j += ",\"show\":";
   j += show::busy() ? "true" : "false";
   j += ",\"fast\":";
-  j += gait::period() <= gait::FAST_PERIOD_MS ? "true" : "false";
+  j += gait::gear() == gait::GEAR_FAST ? "true" : "false";
   j += ",\"locked\":";
   j += safety::locked() ? "true" : "false";
   j += ",\"lockReason\":\"" + String(safety::lockReason()) + "\"";
@@ -305,12 +305,14 @@ void handleWalk() {
   server.send(200, "text/plain; charset=utf-8", g_walk(vx, vy, w, true));
 }
 
-// 速度檔位：只改步態週期（步長不變），走路中切換也可以
+// 速度檔位：整組切換（週期、擺動、該檔的直線修正），走路中切換也可以；檔位存 NVS
 void handleSpeed() {
   bool fast = server.arg("p") == "fast";
-  gait::setPeriod(fast ? gait::FAST_PERIOD_MS : gait::PERIOD_MS);
+  gait::setGear(fast ? gait::GEAR_FAST : gait::GEAR_NORMAL);
   server.send(200, "text/plain; charset=utf-8",
-              String("速度：") + (fast ? "快" : "一般") + "（週期 " + String(gait::period(), 0) + " ms）");
+              String("速度：") + gait::gearName(gait::gear()) + "（週期 " + String(gait::period(), 0) + " ms、擺動 " +
+                  String(gait::stroke(), 0) + "°、直線修正 " + String(gait::trim(), 2) + " / " +
+                  String(gait::heading(), 0) + "°）");
 }
 
 }  // namespace

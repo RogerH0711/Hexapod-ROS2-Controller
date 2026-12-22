@@ -43,7 +43,8 @@ void printHelp() {
       "  walk [vx vy w]                走路：前進／右移／右轉，各 -1..1；0 0 0 = 收步停下；不帶參數看狀態\n"
       "  gperiod [ms]                  讀／暫時改步態週期（600..6000，預設 1000，重開機恢復）\n"
       "  gstroke [deg]                 讀／暫時改支撐期總擺動（10..50，預設 40 = ±20°，重開機恢復）\n"
-      "  gtrim [yaw heading]           讀／改直線修正：轉向 ±0.5、方向 ±45°（負 = 往左修；存 NVS）\n"
+      "  gear [normal|fast]            讀／換速度檔（= 網頁一般／快）：週期、擺動、直線修正整組切換；存 NVS\n"
+      "  gtrim [yaw heading]           讀／改目前這一檔的直線修正：轉向 ±0.5、方向 ±45°（負 = 往左修；存 NVS）\n"
       "  relax                         12 顆全部卸力（腳會軟掉！）\n"
       "安全：60°C 警告並擋住 stand/unfold/all/leg；65°C 自動趴下；全部低於 55°C 解除");
 }
@@ -282,9 +283,18 @@ void handleLine(char *line) {
   } else if (cmd == "gstroke") {
     if (argc >= 2) gait::setStroke(atof(argv[1]));
     Serial.printf("支撐期總擺動 %.0f°（= ±%.1f°）\n", gait::stroke(), gait::stroke() / 2);
+  } else if (cmd == "gear") {
+    if (argc >= 2) {
+      if (!strcmp(argv[1], "fast") || !strcmp(argv[1], "快")) gait::setGear(gait::GEAR_FAST);
+      else if (!strcmp(argv[1], "normal") || !strcmp(argv[1], "一般")) gait::setGear(gait::GEAR_NORMAL);
+      else Serial.println("gear normal 或 gear fast");
+    }
+    Serial.printf("速度檔：%s（週期 %.0f ms、擺動 %.0f°、直線修正 %.3f / %.1f°）\n", gait::gearName(gait::gear()),
+                  gait::period(), gait::stroke(), gait::trim(), gait::heading());
   } else if (cmd == "gtrim") {
     if (argc >= 3) gait::setTrim(atof(argv[1]), atof(argv[2]));
-    Serial.printf("直線修正：轉向 %.3f、方向 %.1f°（負 = 往左修；存 NVS）\n", gait::trim(), gait::heading());
+    Serial.printf("直線修正（%s 檔）：轉向 %.3f、方向 %.1f°（負 = 往左修；存 NVS）\n", gait::gearName(gait::gear()),
+                  gait::trim(), gait::heading());
   } else if (cmd == "sync") {
     while (motion::busy() || pose::busy() || show::busy()) tick();
   } else if (cmd == "settle") {
