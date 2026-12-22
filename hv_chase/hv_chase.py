@@ -76,6 +76,7 @@ ap.add_argument("--kick-approach-vx", type=float, default=0.8, help="leg mode: f
 ap.add_argument("--kick-approach-max", type=float, default=20.0,
                 help="leg mode: give up the approach after this many seconds (no kick, line up again)")
 ap.add_argument("--walk-trim", type=float, default=0.1, help="leg mode: turn rate added while walking straight (+ = right) to cancel drift")
+ap.add_argument("--walk-kp", type=float, default=2.0, help="leg mode: steering gain while approaching: w = trim + walk-kp*(cx-target)/320")
 ap.add_argument("--walk-wmax", type=float, default=0.3, help="leg mode: max |turn rate| while approaching")
 ap.add_argument("--aim-ymin", type=int, default=120, help="leg mode: ball ymin at which --aim-cx-l/-r hold (about the --stop-w distance)")
 ap.add_argument("--aim-near-l", type=int, default=126, help="leg mode: LEFT foot target cx when ymin = --kick-ymin (geometry guess)")
@@ -344,11 +345,37 @@ leg_last = None            # last (median ymin, median cx, max ymax) seen, kept 
 leg_info = ""
 
 
+leg_ref = None             # (n, cx, ymin) of the last frame we kept (ymin may be an estimate)
+# ball bbox width -> ymin (top edge) while the whole ball is in view; from the camera geometry
+# (f ~585 px, tilt ~19 deg, camera ~24.7 cm up, ball ~15 cm). Only differences are used, so the
+# absolute error does not matter much.
+_W2Y = ([141, 166, 193, 210, 225, 254, 267, 289, 314, 333], [79, 98, 119, 132, 144, 169, 181, 203, 229, 251])
+
+
+def ymin_from_n(n):
+    return float(np.interp((n / 0.75) ** 0.5, *_W2Y))
+
+
 def leg_observe(r, now):
-    global leg_obs_t, leg_last
+    """Keep good detections. A frame with stray pixels at the top edge (huge bbox, low fill) but the
+    same pixel count and nearly the same cx as the last kept one is still the ball: its ymin is
+    rubbish, so estimate it from the last kept ymin plus the change the pixel count implies
+    (or just hold it while the ball is cut off by the bottom edge, where n no longer grows)."""
+    global leg_obs_t, leg_last, leg_ref
     if r.has_target and r.n >= A.min_n and fill(r) >= 0.25:
         leg_obs.append((r.ymin, r.cx, r.ymax))
         leg_obs_t = now
+        leg_ref = (r.n, r.cx, r.ymin)
+    elif r.has_target and r.n >= A.min_n and leg_ref and now - leg_obs_t < 1.0 \
+            and 0.7 * leg_ref[0] <= r.n <= 1.4 * leg_ref[0] and abs(r.cx - leg_ref[1]) < 60:
+        if r.ymax >= H - 6:
+            ym = leg_ref[2]
+        else:
+            ym = max(leg_ref[2], leg_ref[2] + ymin_from_n(r.n) - ymin_from_n(leg_ref[0]))
+        ym = int(round(ym))
+        leg_obs.append((ym, r.cx, r.ymax))
+        leg_obs_t = now
+        leg_ref = (r.n, r.cx, ym)
     elif leg_obs and now - leg_obs_t > 0.4:
         leg_obs.clear()
     if leg_obs:
@@ -381,11 +408,12 @@ def leg_reached(now):
         ym, cx, _ = leg_last
         if ym >= A.kick_ymin:
             return None
-        wt = clamp(A.walk_trim + clamp(leg_turn(cx - leg_target(ym)), -A.walk_wmax, A.walk_wmax),
-                   -A.walk_wmax, A.walk_wmax)
+        err = (cx - leg_target(ym)) / (W / 2)
+        wt = clamp(A.walk_trim + A.walk_kp * (-err if A.flip_turn else err), -A.walk_wmax, A.walk_wmax)
     else:
-        # ball gone: it slid out of the bottom of the frame -> it is at our feet
-        if leg_last and (leg_last[2] >= H - 6 or leg_last[0] >= A.kick_ymin - 40):
+        # ball gone (no target / too few pixels for 0.4 s): only counts as "slid out under the
+        # camera" if its last top edge was already close to kick-ymin
+        if leg_last and leg_last[0] >= A.kick_ymin - 60:
             return None
         if now - leg_obs_t > 0.6:
             print("  approach: ball lost far from the feet -> line up again")
