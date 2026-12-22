@@ -201,6 +201,25 @@ void buildCircle() {
   frame(700);
 }
 
+// 踢球參數：左前腳（第 1 隻）髖 + = 往正前方，右前腳（第 2 隻）髖 - = 往正前方（從上往下看順時針為 +）
+float g_kickAim = 25, g_kickWind = 20, g_kickStrike = -20;
+uint16_t g_kickMs = 150;
+
+void buildKick(int n) {
+  const float s = n == 1 ? 1 : -1;
+  lift(n, g_kickWind);  // 預備：腳尖稍微離地，腳轉向正前方
+  hip(n, s * g_kickAim);
+  frame(300);
+  g_pose[n - 1].lift = g_kickStrike;  // 甩出去：抬腿關節往上，腳尖往外、往上掃過球
+  frame(g_kickMs, true);
+  frame(120);  // 停一下讓腳跟球接觸完
+  lift(n, g_kickWind);
+  frame(300);
+  lift(n, 0);  // 放回站姿高度，髖回正
+  hip(n, 0);
+  frame(400);
+}
+
 bool startFrame(String &msg) {
   const Frame &f = g_frames[g_cur];
   return motion::start(f.legs, f.ms, msg, !f.linear);
@@ -212,6 +231,55 @@ void setPushup(float depth, int ms, int count) {
   g_pushDepth = constrain(depth, -80.0f, -30.0f);
   g_pushMs = constrain(ms, 300, 2000);
   g_pushCount = constrain(count, 1, 10);
+}
+
+void setKick(float aim, float wind, float strike, int ms) {
+  g_kickAim = constrain(aim, 0.0f, 40.0f);
+  g_kickWind = constrain(wind, 0.0f, 40.0f);
+  g_kickStrike = constrain(strike, -60.0f, 30.0f);
+  g_kickMs = constrain(ms, 80, 600);
+}
+
+String kickConfig() {
+  return String("踢球參數：aim ") + g_kickAim + "°  wind " + g_kickWind + "°  strike " + g_kickStrike + "°  " +
+         g_kickMs + " ms";
+}
+
+bool kick(char side, String &msg) {
+  int n = side == 'L' || side == 'l' ? 1 : side == 'R' || side == 'r' ? 2 : 0;
+  if (!n) {
+    msg = "要指定 L（左前）或 R（右前）";
+    return false;
+  }
+  if (safety::locked()) {
+    msg = safety::lockMessage();
+    return false;
+  }
+  if (gait::walking()) {
+    msg = "走路中，先停下來";
+    return false;
+  }
+  if (g_active || !motion::engaged() || motion::busy() || pose::busy()) {
+    msg = "要先站好（stand）才能踢";
+    return false;
+  }
+  LegAngles t[NUM_LEGS];
+  motion::target(t);
+  for (int i = 0; i < NUM_LEGS; i++) {
+    // 走完路 settle 之後會差幾度，放寬到 8°；其他腳就停在原地
+    if (fabsf(t[i].lift - pose::STAND_LIFT[i]) > 8 || fabsf(t[i].hip) > 8) {
+      msg = "要先站好（stand）才能踢";
+      return false;
+    }
+  }
+  g_n = 0;
+  memcpy(g_pose, t, sizeof(g_pose));
+  buildKick(n);
+  g_cur = 0;
+  g_settleAt = 0;
+  g_active = startFrame(msg);
+  if (g_active) msg = n == 1 ? "左前腳踢球" : "右前腳踢球";
+  return g_active;
 }
 
 bool isShow(const String &name) {

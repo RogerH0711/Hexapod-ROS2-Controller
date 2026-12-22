@@ -11,6 +11,13 @@ namespace show {
 bool play(const String &name, String &msg);
 // 伏地挺身參數（重開機恢復 -40° / 450ms / 3 下）：深度 -80..-30°，每半下 300..2000ms，1..10 下
 void setPushup(float depth, int ms, int count);
+// 踢球：第 1 隻（左前，side 'L'）或第 2 隻（右前，'R'）腳。從目前站姿開始（容許 8° 誤差），
+// 抬腳、髖轉向正前方 → 抬腿關節快速往上甩（腳尖往外、往上掃）→ 收回 → 放下，其他 5 隻腳不動。
+bool kick(char side, String &msg);
+// 踢球參數（重開機恢復預設）：aim 髖往正前方轉幾度 0..40、wind 預備時抬高幾度 0..40、
+// strike 甩出去時抬腿的絕對角度 -60..30、ms 甩出去花多久 80..600
+void setKick(float aim, float wind, float strike, int ms);
+String kickConfig();
 bool isShow(const String &name);
 void update();  // 在 loop() 裡一直呼叫
 bool busy();

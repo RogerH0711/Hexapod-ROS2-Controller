@@ -13,6 +13,8 @@ const gpio_num_t PIN = GPIO_NUM_1;
 const int BAUD = 115200;
 
 WalkFn g_walk = nullptr;
+KickFn g_kick = nullptr;
+BusyFn g_busy = nullptr;
 bool g_installed = false, g_on = false;
 uint32_t g_lines = 0, g_walks = 0, g_errs = 0, g_echoBad = 0, g_overflow = 0;
 
@@ -75,6 +77,19 @@ void handle(char *line) {
     }
     g_walks++;
     reply(walk(vx, w));
+  } else if (!strcmp(argv[0], "K")) {
+    String msg;
+    if (argc < 2 || strlen(argv[1]) != 1) {
+      g_errs++;
+      reply("ERR ARGS");
+    } else if (g_kick(argv[1][0], msg)) {
+      reply("OK KICK");
+    } else {
+      g_errs++;
+      reply("ERR " + msg);
+    }
+  } else if (!strcmp(argv[0], "BUSY")) {
+    reply(g_busy() ? "OK BUSY" : "OK IDLE");
   } else if (!strcmp(argv[0], "STOP")) {
     reply(walk(0, 0));
   } else if (!strcmp(argv[0], "STATS")) {
@@ -105,8 +120,10 @@ struct LineBuf {
 
 }  // namespace
 
-void begin(WalkFn walkFn) {
+void begin(WalkFn walkFn, KickFn kickFn, BusyFn busyFn) {
   g_walk = walkFn;
+  g_kick = kickFn;
+  g_busy = busyFn;
   uart_config_t cfg = {};
   cfg.baud_rate = BAUD;
   cfg.data_bits = UART_DATA_8_BITS;
