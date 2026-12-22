@@ -45,6 +45,10 @@ ap.add_argument("--search-w", type=float, default=0.25, help="turn rate while se
 ap.add_argument("--search-after", type=float, default=1.5, help="seconds lost before searching")
 ap.add_argument("--search-max", type=float, default=10.0, help="give up searching after this many seconds")
 ap.add_argument("--flip-turn", action="store_true", help="swap left/right if the robot turns away")
+ap.add_argument("--show", action="store_true",
+                help="Jupyter (%%run): live camera view with bbox / state / target lines, updated in place; fewer text lines")
+ap.add_argument("--show-ms", type=int, default=300, help="--show: update the picture at most this often (ms)")
+ap.add_argument("--show-scale", type=float, default=0.75, help="--show: picture size (1 = 640x360)")
 ap.add_argument("--max-sec", type=float, default=0, help="stop after this many seconds (0 = until Ctrl+C)")
 ap.add_argument("--kick", action="store_true", help="when arrived and centred, charge forward to push the ball, then chase again")
 ap.add_argument("--kick-vx", type=float, default=1.0, help="forward speed of the charge")
@@ -471,6 +475,70 @@ def leg_filter(vx, w, state, now, r):
     return leg_go_stop(now)                          # already close (e.g. after a miss): no extra steps
 
 
+# ------------------------------------------------------------------ --show (Jupyter live view)
+show_h = None              # IPython display handle, updated in place
+show_fail = 0
+if A.show:
+    try:
+        from IPython.display import display as _ip_display, Image as _ip_Image
+        get_ipython()                                   # noqa: F821  (only exists inside IPython)
+    except Exception:
+        print("--show needs Jupyter/IPython (%run hv_chase.py ... --show); showing nothing")
+        A.show = False
+
+STATE_COL = {"chase": (0, 200, 0), "turn": (0, 200, 200), "arrived": (255, 160, 0), "lost": (128, 128, 128),
+             "search": (200, 0, 200), "BACK": (0, 128, 255)}
+
+
+def show_frame(f, r, state, sent, reply, fps, t):
+    """Draw the overlay and push it to the notebook. Never raises: three failures turn --show off."""
+    global show_h, show_fail
+    try:
+        img = f.copy()
+        col = STATE_COL.get(state, (0, 0, 255) if state.startswith(("KICK", "stop")) else (0, 255, 255))
+        if A.kick_mode == "leg":
+            if A.kick_ymin > 0:
+                cv2.line(img, (0, A.kick_ymin), (W - 1, A.kick_ymin), (0, 0, 255), 1)
+                cv2.putText(img, f"kick-ymin {A.kick_ymin}", (W - 150, A.kick_ymin - 5),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
+            ym = leg_last[0] if leg_obs else (r.ymin if r.has_target else A.aim_ymin)
+            tx = int(leg_target(ym))
+            cv2.line(img, (tx, 0), (tx, H - 1), (0, 255, 255), 1)
+            cv2.putText(img, f"target {leg_next} {tx}", (min(tx + 4, W - 120), 68),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+        else:
+            cv2.line(img, (W // 2, 0), (W // 2, H - 1), (0, 255, 255), 1)
+        if r.has_target:
+            cv2.rectangle(img, (r.xmin, r.ymin), (r.xmax, r.ymax), (0, 255, 0), 2)
+            cv2.circle(img, (int(r.cx), int(r.cy) if hasattr(r, "cy") else (r.ymin + r.ymax) // 2), 5, (0, 0, 255), -1)
+            info = f"cx={r.cx} w={r.xmax - r.xmin + 1} ymin={r.ymin} fill={fill(r):.2f}"
+        else:
+            info = "no ball"
+        cv2.rectangle(img, (0, 0), (250, 48), (0, 0, 0), -1)
+        cv2.putText(img, state, (6, 38), cv2.FONT_HERSHEY_SIMPLEX, 1.2, col, 3)
+        cv2.rectangle(img, (0, H - 44), (W - 1, H - 1), (0, 0, 0), -1)
+        cv2.putText(img, f"{t:6.1f}s  {fps:4.1f} fps  {info}", (6, H - 26), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        cv2.putText(img, f"sent: {sent or '-'}   ESP32: {reply or ('-' if A.go else 'dry run')}", (6, H - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        if A.show_scale != 1.0:
+            img = cv2.resize(img, None, fx=A.show_scale, fy=A.show_scale, interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        if not ok:
+            raise RuntimeError("imencode failed")
+        pic = _ip_Image(data=buf.tobytes(), format="jpeg")
+        if show_h is None:
+            show_h = _ip_display(pic, display_id=True)
+        else:
+            show_h.update(pic)
+        show_fail = 0
+    except Exception as e:                              # the robot matters more than the picture
+        show_fail += 1
+        print("  --show error:", repr(e))
+        if show_fail >= 3:
+            print("  --show off after 3 errors; control keeps running")
+            A.show = False
+
+
 running = True
 
 
@@ -479,7 +547,7 @@ def on_sigint(sig, frm):
     running = False
 
 
-signal.signal(signal.SIGINT, on_sigint)
+old_sigint = signal.signal(signal.SIGINT, on_sigint)   # restored at the end (Jupyter kernel needs its own back)
 
 out = open(os.path.join(HERE, time.strftime("chase_%m%d_%H%M%S.csv")), "w", newline="")
 wr = csv.writer(out)
@@ -497,6 +565,10 @@ print("Ctrl+C to stop")
 t0 = last_send = time.time()
 n_frames = n_err = 0
 last_reply = ""
+last_show = last_print = 0.0
+last_printed_state = ""
+fps, fps_t, fps_n = 0.0, t0, 0
+last_sent = ""
 try:
     while running:
         tf = time.time()
@@ -532,11 +604,20 @@ try:
                 if reply != last_reply and not reply.startswith("OK"):
                     print("  ESP32:", reply or "(no reply)")
                 last_reply = reply
+            last_sent = sent
             bw = r.xmax - r.xmin + 1 if r.has_target else 0
-            print(f"{now - t0:6.1f}s {state:7s} n={r.n:6d} cx={r.cx if r.has_target else '-':>4} "
+            if not A.show or state != last_printed_state or now - last_print >= 2.0:
+                last_print, last_printed_state = now, state
+                print(f"{now - t0:6.1f}s {state:7s} n={r.n:6d} cx={r.cx if r.has_target else '-':>4} "
                   f"w={bw:3d} y={r.ymin:3d}-{r.ymax:3d} fill={fill(r):.2f} -> {sent:16s} {reply}")
         wr.writerow([f"{now - t0:.3f}", int(r.has_target), r.n, r.cx, r.xmax - r.xmin + 1 if r.has_target else 0,
                      r.ymin, r.ymax, f"{fill(r):.3f}", state, f"{vx:.2f}", f"{w:.2f}", sent, reply, f"{(now - tf) * 1e3:.0f}"])
+        fps_n += 1
+        if now - fps_t >= 1.0:
+            fps, fps_t, fps_n = fps_n / (now - fps_t), now, 0
+        if A.show and now - last_show >= A.show_ms / 1000.0:
+            last_show = now
+            show_frame(f, r, state, last_sent, last_reply, fps, now - t0)
         if A.max_sec and now - t0 > A.max_sec:
             break
 finally:
@@ -549,5 +630,10 @@ finally:
         print("ESP32:", transact("STATS")[1])
     cap.release()
     out.close()
+    signal.signal(signal.SIGINT, old_sigint)
+    try:
+        core.buf.freebuffer()                # give the DMA buffer back so the cell can be re-run
+    except Exception:
+        pass
     dt = time.time() - t0
     print(f"{n_frames} frames in {dt:.1f}s ({n_frames / max(dt, 1e-6):.1f} fps), {n_err} non-OK replies")
