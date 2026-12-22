@@ -36,6 +36,7 @@ ap.add_argument("--min-n", type=int, default=1000, help="... or this many pixels
 ap.add_argument("--min-fill", type=float, default=0.35, help="pixels / bbox area; a ball is ~0.6-0.78, scattered noise is far lower")
 ap.add_argument("--vx", type=float, default=0.8, help="forward speed when the ball is far (0..1); hip swing = vx * 40 deg total")
 ap.add_argument("--vx-min", type=float, default=0.4, help="never chase slower than this: below ~0.3 the hips barely move (walks on the spot)")
+ap.add_argument("--slow-w", type=int, default=0, help="start slowing down (vx -> vx-min) only once the bbox is this wide (0 = --min-w, i.e. slow down the whole way)")
 ap.add_argument("--kp", type=float, default=0.8, help="turn gain: w = kp * (cx-320)/320")
 ap.add_argument("--wmax", type=float, default=0.6, help="max turn rate")
 ap.add_argument("--dead", type=float, default=0.08, help="no turning inside this |error|")
@@ -293,7 +294,8 @@ def decide(r, now):
     if abs(err) > A.turn_first:
         return 0.0, w, "turn"
     # slow down as the ball grows: vx at min_w, down to vx_min near stop_w
-    k = clamp((A.stop_w - bw_med) / max(1, A.stop_w - A.min_w), 0.0, 1.0)
+    slow_from = A.slow_w or A.min_w                 # full --vx until the bbox is this wide
+    k = clamp((A.stop_w - bw_med) / max(1, A.stop_w - slow_from), 0.0, 1.0)
     return A.vx_min + (A.vx - A.vx_min) * k, w, "chase"
 
 
