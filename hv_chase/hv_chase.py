@@ -51,6 +51,9 @@ ap.add_argument("--show-ms", type=int, default=300, help="--show: update the pic
 ap.add_argument("--show-scale", type=float, default=0.75, help="--show: picture size (1 = 640x360)")
 ap.add_argument("--no-tel", action="store_true", help="do not ask the ESP32 for status (T 0/1/2)")
 ap.add_argument("--tel-every", type=int, default=2, help="ask one status part (T 0, T 1, T 2 in turn) every N W periods")
+ap.add_argument("--web", action="store_true",
+                help="also publish every frame + info to hv_web.py (teammate's web page, separate process)")
+ap.add_argument("--web-port", type=int, default=8080, help="--web: port for hv_web.start()")
 ap.add_argument("--max-sec", type=float, default=0, help="stop after this many seconds (0 = until Ctrl+C)")
 ap.add_argument("--kick", action="store_true", help="when arrived and centred, charge forward to push the ball, then chase again")
 ap.add_argument("--kick-vx", type=float, default=1.0, help="forward speed of the charge")
@@ -641,6 +644,14 @@ def status_panel(now):
     return p
 
 
+def cur_target(r):
+    """Where the target cx line is right now (leg mode: moves with the ball's distance)."""
+    if A.kick_mode != "leg":
+        return W // 2
+    ym = leg_last[0] if leg_obs else (r.ymin if r.has_target else A.aim_ymin)
+    return int(leg_target(ym))
+
+
 def show_frame(f, r, state, sent, reply, fps, t):
     """Draw the overlay and push it to the notebook. Never raises: three failures turn --show off."""
     global show_h, show_fail
@@ -652,8 +663,7 @@ def show_frame(f, r, state, sent, reply, fps, t):
                 cv2.line(img, (0, A.kick_ymin), (W - 1, A.kick_ymin), (0, 0, 255), 1)
                 cv2.putText(img, f"kick-ymin {A.kick_ymin}", (W - 150, A.kick_ymin - 5),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
-            ym = leg_last[0] if leg_obs else (r.ymin if r.has_target else A.aim_ymin)
-            tx = int(leg_target(ym))
+            tx = cur_target(r)
             cv2.line(img, (tx, 0), (tx, H - 1), (0, 255, 255), 1)
             cv2.putText(img, f"target {leg_next} {tx}", (min(tx + 4, W - 120), 68),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
@@ -689,6 +699,74 @@ def show_frame(f, r, state, sent, reply, fps, t):
         if show_fail >= 3:
             print("  --show off after 3 errors; control keeps running")
             A.show = False
+
+
+# ------------------------------------------------------------------ --web (hv_web.py, separate process)
+# Interface agreed in HexaVision_demo_web_spec v0.2 section 4: pub = hv_web.start(port); pub.publish(frame, info)
+# every frame (must not block); pub.close() at the end. Any error there only turns --web off.
+pub = None
+web_fail = 0
+web_warn_t = [0.0]
+if A.web:
+    try:
+        import hv_web
+        pub = hv_web.start(port=A.web_port)
+        print(f"--web: hv_web started on port {A.web_port}")
+    except Exception as e:
+        print("--web: could not start hv_web:", repr(e), "-> running without the web page")
+        pub = None
+
+
+def tel_info(now):
+    """ESP32 status for the web page (spec 4.4). Copies, so the other process never sees a dict we
+    are still changing."""
+    return {"ok": False if A.no_tel else tel["ok"],
+            "t0": dict(tel["t0"]),
+            "t0_age": (now - tel["t0_t"]) if tel["t0_t"] else None,
+            "joints": {j: list(v) for j, v in tel["joints"].items()},
+            "j_age": {j: now - t_ for j, t_ in tel["j_t"].items()}}
+
+
+def make_info(now, r, state, vx, w, sent, reply, uart_ms, frame_ms):
+    has = bool(r.has_target)
+    return {"t": now - t0, "found": bool(r.found), "has_target": has, "n": int(r.n),
+            "cx": r.cx if has else None, "cy": r.cy if has else None,
+            "bbox": [int(r.xmin), int(r.ymin), int(r.xmax), int(r.ymax)],
+            "bbox_w": int(r.xmax - r.xmin + 1) if has else 0, "fill": float(fill(r)),
+            "state": state, "vx": float(vx), "w": float(w), "sent": sent, "reply": reply,
+            "last_sent": last_sent, "last_reply": last_reply, "go": bool(A.go), "kick_mode": A.kick_mode if A.kick else "chase",
+            "leg_next": leg_next, "target_cx": cur_target(r), "kick_ymin": A.kick_ymin if A.kick_mode == "leg" else 0,
+            "fps": float(fps), "frame_ms": float(frame_ms),
+            "timing": {k: v * 1000.0 for k, v in getattr(r, "timing", {}).items()},
+            "uart_ms": uart_ms, "n_err": n_err, "lock": lock, "tel": tel_info(now)}
+
+
+def web_publish(f, info):
+    global pub, web_fail
+    try:
+        t_ = time.perf_counter()
+        pub.publish(f, info)
+        dt = (time.perf_counter() - t_) * 1e3
+        if dt > 20 and time.time() - web_warn_t[0] > 5.0:     # at most one warning per 5 s
+            web_warn_t[0] = time.time()
+            print(f"  --web: publish() took {dt:.0f} ms (should be < 1 ms; it must not block)")
+        web_fail = 0
+    except Exception as e:
+        web_fail += 1
+        print("  --web error:", repr(e))
+        if web_fail >= 3:
+            print("  --web off after 3 errors; control keeps running")
+            web_close()
+
+
+def web_close():
+    global pub
+    if pub is not None:
+        try:
+            pub.close()
+        except Exception as e:
+            print("  --web close error:", repr(e))
+        pub = None
 
 
 running = True
@@ -742,7 +820,7 @@ try:
         if lock:                                        # ESP32 locked: stand still, no kicks
             vx, w, state = 0.0, 0.0, "LOCK-" + lock
             leg_cmd, leg_state, aim_since = None, "", None
-        sent, reply = "", ""
+        sent, reply, uart_ms = "", "", None
         if leg_cmd or now - last_send >= A.period:
             last_send = now
             if leg_cmd:
@@ -752,7 +830,9 @@ try:
             else:
                 sent = f"W {vx:.2f} {w:.2f}"
             if A.go:
+                t_u = time.perf_counter()
                 ok, reply = transact(sent)
+                uart_ms = (time.perf_counter() - t_u) * 1e3
                 if sent.startswith("K ") and not reply.startswith("OK"):
                     leg_state, leg_t = "cool", now        # kick refused: wait, then line up again
                 if not reply.startswith("OK") and reply != "PONG":
@@ -777,6 +857,8 @@ try:
         fps_n += 1
         if now - fps_t >= 1.0:
             fps, fps_t, fps_n = fps_n / (now - fps_t), now, 0
+        if pub is not None:
+            web_publish(f, make_info(now, r, state, vx, w, sent, reply, uart_ms, (time.time() - tf) * 1e3))
         if A.show and now - last_show >= A.show_ms / 1000.0:
             last_show = now
             show_frame(f, r, state, last_sent, last_reply, fps, now - t0)
@@ -790,6 +872,7 @@ finally:
                 break
         print("STOP ->", rep)
         print("ESP32:", transact("STATS")[1])
+    web_close()
     cap.release()
     out.close()
     signal.signal(signal.SIGINT, old_sigint)
