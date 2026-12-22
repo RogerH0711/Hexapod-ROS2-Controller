@@ -55,7 +55,19 @@ ap.add_argument("--kick-back-vx", type=float, default=0.6, help="backwards speed
 ap.add_argument("--kick-aim", type=float, default=0.15, help="|cx error| (0..1) that counts as centred")
 ap.add_argument("--kick-hold", type=float, default=0.6, help="must stay arrived and centred this long before kicking")
 ap.add_argument("--kick-cool", type=float, default=2.0, help="no new kick for this long after one")
+ap.add_argument("--kick-mode", choices=["charge", "leg"], default="charge",
+                help="charge: walk through the ball (old --kick); leg: stop, line the ball up with a front foot, "
+                     "send K L / K R, alternating feet (needs hexapod_fw with the K command)")
+ap.add_argument("--kick-first", choices=["L", "R"], default="L", help="leg mode: which front foot kicks first")
+ap.add_argument("--aim-cx-l", type=int, default=250, help="leg mode: ball cx when it sits in front of the LEFT front foot (measure!)")
+ap.add_argument("--aim-cx-r", type=int, default=390, help="leg mode: ball cx when it sits in front of the RIGHT front foot (measure!)")
+ap.add_argument("--kick-w", type=int, default=0, help="leg mode: bbox width needed before kicking (0 = same as --stop-w)")
+ap.add_argument("--kick-tol", type=int, default=25, help="leg mode: |cx - aim-cx| in px that counts as lined up")
+ap.add_argument("--kick-turn-min", type=float, default=0.15, help="leg mode: smallest turn rate while lining up (below ~0.1 it barely turns)")
+ap.add_argument("--kick-wait", type=float, default=1.8, help="leg mode: seconds to wait after K before walking again")
 A = ap.parse_args()
+if A.kick_mode == "leg":
+    A.kick = True
 THRESH = dict(h=tuple(A.h), s=tuple(A.s), v=tuple(A.v))
 W, H = 640, 360
 
@@ -303,6 +315,60 @@ def kick_filter(vx, w, state, now, r):
     return vx, w, state
 
 
+# ------------------------------------------------------------------ leg kick (alternating front feet)
+leg_next = A.kick_first
+leg_cmd = None            # a K command waiting to be sent instead of W
+leg_state, leg_t = "", 0.0
+last_reply = ""
+
+
+def leg_filter(vx, w, state, now, r):
+    """arrived -> turn in place until the ball sits in front of the next foot -> W 0 0 until
+    the ESP32 says OK IDLE -> K L/R -> wait kick_wait (send PING) -> cool -> other foot."""
+    global leg_next, leg_cmd, leg_state, leg_t, aim_since
+    if leg_state == "kick":
+        if now - leg_t < A.kick_wait:
+            return 0.0, 0.0, "KICK-" + leg_next
+        leg_state, leg_t = "cool", now
+        leg_next = "R" if leg_next == "L" else "L"
+    if leg_state == "cool":
+        if now - leg_t < A.kick_cool:
+            return vx, w, state
+        leg_state = ""
+    bw = r.xmax - r.xmin + 1 if r.has_target else 0
+    need_w = A.kick_w or A.stop_w
+    if state != "arrived" or bw < need_w - A.stop_hyst:
+        if leg_state == "stop":
+            leg_state = ""
+        aim_since = None
+        return vx, w, state
+    target = A.aim_cx_l if leg_next == "L" else A.aim_cx_r
+    err_px = r.cx - target if r.has_target else 0
+    if leg_state == "stop":
+        # waiting for the gait to finish its last step; a real reply says OK IDLE
+        if (A.go and last_reply == "OK IDLE") or (not A.go and now - leg_t > 0.6):
+            leg_cmd, leg_state, leg_t = "K " + leg_next, "kick", now
+            return 0.0, 0.0, "KICK-" + leg_next
+        if abs(err_px) > 2 * A.kick_tol:
+            leg_state = ""                           # ball rolled off: line up again
+        return 0.0, 0.0, "stop-" + leg_next
+    if abs(err_px) > A.kick_tol:
+        aim_since = None
+        k = err_px / (W / 2)
+        if A.flip_turn:
+            k = -k
+        wt = clamp(A.kp * k, -A.wmax, A.wmax)
+        if abs(wt) < A.kick_turn_min:
+            wt = A.kick_turn_min if wt > 0 else -A.kick_turn_min
+        return 0.0, wt, "aim-" + leg_next
+    if aim_since is None:
+        aim_since = now
+    if now - aim_since >= A.kick_hold:
+        aim_since, leg_state, leg_t = None, "stop", now
+        return 0.0, 0.0, "stop-" + leg_next
+    return 0.0, 0.0, "aim-" + leg_next
+
+
 running = True
 
 
@@ -317,6 +383,9 @@ out = open(os.path.join(HERE, time.strftime("chase_%m%d_%H%M%S.csv")), "w", newl
 wr = csv.writer(out)
 wr.writerow(["t", "found", "n", "cx", "bbox_w", "ymin", "ymax", "fill", "state", "vx", "w", "sent", "reply", "frame_ms"])
 
+if A.kick_mode == "leg":
+    print(f"LEG KICK: first {A.kick_first}, ball cx target L={A.aim_cx_l} R={A.aim_cx_r} (+-{A.kick_tol}px), "
+          f"kick when bbox w >= {A.kick_w or A.stop_w}")
 print("=" * 60)
 print("GO: sending W every %.0f ms" % (A.period * 1e3) if A.go else "DRY RUN: nothing moves (add --go)")
 print("Ctrl+C to stop")
@@ -336,15 +405,24 @@ try:
                 cv2.rectangle(snap, (r.xmin, r.ymin), (r.xmax, r.ymax), (0, 0, 255), 2)
             cv2.imwrite(os.path.join(HERE, "chase_start.jpg"), snap)
         vx, w, state = decide(r, now)
-        if A.kick:
+        if A.kick_mode == "leg":
+            vx, w, state = leg_filter(vx, w, state, now, r)
+        elif A.kick:
             vx, w, state = kick_filter(vx, w, state, now, r)
         sent, reply = "", ""
-        if now - last_send >= A.period:
+        if leg_cmd or now - last_send >= A.period:
             last_send = now
-            sent = f"W {vx:.2f} {w:.2f}"
+            if leg_cmd:
+                sent, leg_cmd = leg_cmd, None
+            elif state.startswith("KICK-"):
+                sent = "PING"                         # W would be refused while the leg moves
+            else:
+                sent = f"W {vx:.2f} {w:.2f}"
             if A.go:
                 ok, reply = transact(sent)
-                if not reply.startswith("OK"):
+                if sent.startswith("K ") and not reply.startswith("OK"):
+                    leg_state, leg_t = "cool", now        # kick refused: wait, then line up again
+                if not reply.startswith("OK") and reply != "PONG":
                     n_err += 1
                 if reply != last_reply and not reply.startswith("OK"):
                     print("  ESP32:", reply or "(no reply)")

@@ -110,6 +110,7 @@ legacy/              v1 的 ROS 2 步態控制程式
 | `wave` / `pushup` / `dance` / `circle` / `stretch` | 表演動作 |
 | `status` / `temps` | 讀 12 顆舵機的位置、溫度、電壓 |
 | `joint n lift\|hip deg` | 只動第 n 隻腳的一個關節 |
+| `kick L\|R` / `kickcfg [aim wind strike ms]` | 前腳踢球、調踢球參數 |
 | `link on\|off` | 開關 PYNQ 指令通道（開著時 USB 看不到輸出） |
 | `tlimit [警告 趴下]` | 暫時調整溫度門檻（重開機恢復 60/65） |
 | `gtrim yaw heading` | 直線修正，存在 NVS。**換一塊 HAT 之後要重新設定** |
@@ -151,6 +152,8 @@ legacy/              v1 的 ROS 2 步態控制程式
 | `PING` | `PONG` | 確認通道 |
 | `W vx w` | `OK WALK` / `OK IDLE` / `ERR …` | 前進與轉向，各 -1～1；過熱、還沒站好時回 `ERR` |
 | `STOP` | `OK …` | 停步 |
+| `K L` / `K R` | `OK KICK` / `ERR …` | 左前／右前腳踢球（要停著、站好） |
+| `BUSY` | `OK BUSY` / `OK IDLE` | 踢球或表演是否還在做 |
 | `STATS` | 計數 | 收到的行數、走路指令數、錯誤數 |
 
 GPIO1 同時也是 USB 序列埠的 TX，所以通道開著時 USB 看不到輸出（但還收得到指令）；用 USB 輸入 `link off` 恢復。
@@ -161,7 +164,8 @@ GPIO1 同時也是 USB 序列埠的 TX，所以通道開著時 USB 看不到輸�
 cd hv_chase
 python3 hv_chase.py                                   # 乾跑：只印判斷，不送指令
 python3 hv_chase.py --go --vx 1.0 --vx-min 0.6         # 追球
-python3 hv_chase.py --go --vx 1.0 --vx-min 0.6 --kick  # 追球 + 踢球
+python3 hv_chase.py --go --vx 1.0 --vx-min 0.6 --kick  # 追球 + 整台衝過去推球
+python3 hv_chase.py --go --vx 1.0 --vx-min 0.6 --kick-mode leg --aim-cx-l 250 --aim-cx-r 390  # 左右前腳輪流踢
 ```
 
 狀態機：`search`（原地轉著找）→ `turn`（球偏太多先原地轉）→ `chase`（邊走邊修正方向，越近越慢）→ `arrived`（bbox 寬度達 `--stop-w` 停下，有遲滯避免抖動）→ `aim` → `KICK`（衝到球消失在鏡頭下後再推一段）→ `BACK`（球沒看到才後退）。參數說明見 [`hv_chase/README.md`](hv_chase/README.md)。

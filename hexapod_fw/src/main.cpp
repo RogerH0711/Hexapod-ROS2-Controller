@@ -36,6 +36,8 @@ void printHelp() {
       "  joint <n> <lift|hip> <deg>    只動第 n 隻腳的一個關節（走路範圍內；卸力中會在原位上力）\n"
       "  sync                          等目前的動作做完才回提示字元\n"
       "  stop                          停在目前位置（仍上力）\n"
+      "  kick <L|R>                    左前／右前腳踢球（要站好、停著）\n"
+      "  kickcfg [aim wind strike ms]  讀／暫時改踢球參數（重開機恢復 25 20 -20 150）\n"
       "  link [on|off]                 PYNQ 指令通道（GPIO1）；開著時 USB 看不到輸出，off 恢復\n"
       "  settle                        把目標改成實際位置（站著時減少硬推發熱）\n"
       "  walk [vx vy w]                走路：前進／右移／右轉，各 -1..1；0 0 0 = 收步停下；不帶參數看狀態\n"
@@ -184,6 +186,18 @@ void handleLine(char *line) {
     pynq::print();
     return;
   }
+  if (cmd == "kick") {
+    String msg;
+    bool ok = argc >= 2 && show::kick(argv[1][0], msg);
+    Serial.println(argc < 2 ? "用法：kick <L|R>" : ok ? msg : msg + "（沒踢）");
+    return;
+  }
+  if (cmd == "kickcfg") {
+    if (argc >= 5) show::setKick(atof(argv[1]), atof(argv[2]), atof(argv[3]), atoi(argv[4]));
+    else if (argc > 1) Serial.println("用法：kickcfg <aim> <wind> <strike> <ms>");
+    Serial.println(show::kickConfig());
+    return;
+  }
   if (cmd == "joint") {
     if (argc < 4 || (strcmp(argv[2], "lift") && strcmp(argv[2], "hip"))) {
       Serial.println("用法：joint <腳 1..6> <lift|hip> <角度>");
@@ -291,7 +305,7 @@ void setup() {
   printHelp();
   gait::begin();
   web::begin(poseAction, walkAction, jointAction);
-  pynq::begin(walkAction);  // 最後才接，開機訊息在 USB 還看得到
+  pynq::begin(walkAction, show::kick, show::busy);  // 最後才接，開機訊息在 USB 還看得到
   Serial.print("> ");
 }
 
