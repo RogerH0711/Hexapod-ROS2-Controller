@@ -65,10 +65,17 @@ ap.add_argument("--kick-w", type=int, default=0, help="leg mode: bbox width need
 ap.add_argument("--kick-tol", type=int, default=25, help="leg mode: |cx - aim-cx| in px that counts as lined up")
 ap.add_argument("--kick-turn-min", type=float, default=0.15, help="leg mode: smallest turn rate while lining up (below ~0.1 it barely turns)")
 ap.add_argument("--kick-wait", type=float, default=1.8, help="leg mode: seconds to wait after K before walking again")
-ap.add_argument("--kick-approach", type=float, default=0.0,
-                help="leg mode: after lining up, walk straight this many seconds blind (the ball is under the "
-                     "camera near the feet), then stop and kick. 0 = kick where we lined up")
-ap.add_argument("--kick-approach-vx", type=float, default=0.5, help="leg mode: forward speed of that blind walk (>= ~0.3 or it steps in place)")
+ap.add_argument("--kick-ymin", type=int, default=300,
+                help="leg mode: after lining up, walk on (steering) until the ball's top edge (median ymin) "
+                     "reaches this row, or the ball leaves the bottom of the frame; then stop and kick. 0 = kick where lined up")
+ap.add_argument("--kick-approach-vx", type=float, default=0.8, help="leg mode: forward speed of that approach (>= ~0.3 or it steps in place)")
+ap.add_argument("--kick-approach-max", type=float, default=20.0,
+                help="leg mode: give up the approach after this many seconds (no kick, line up again)")
+ap.add_argument("--walk-trim", type=float, default=0.1, help="leg mode: turn rate added while walking straight (+ = right) to cancel drift")
+ap.add_argument("--walk-wmax", type=float, default=0.3, help="leg mode: max |turn rate| while approaching")
+ap.add_argument("--aim-ymin", type=int, default=120, help="leg mode: ball ymin at which --aim-cx-l/-r hold (about the --stop-w distance)")
+ap.add_argument("--aim-near-l", type=int, default=126, help="leg mode: LEFT foot target cx when ymin = --kick-ymin (geometry guess)")
+ap.add_argument("--aim-near-r", type=int, default=514, help="leg mode: RIGHT foot target cx when ymin = --kick-ymin (geometry guess)")
 ap.add_argument("--kick-leg-back", type=float, default=1.0,
                 help="leg mode: after the kick, if the ball is not in view, walk backwards this long "
                      "(at --kick-back-vx, stops early once seen), then search")
@@ -327,22 +334,97 @@ leg_next = A.kick_first
 leg_cmd = None            # a K command waiting to be sent instead of W
 leg_state, leg_t = "", 0.0
 last_reply = ""
+leg_obs = deque(maxlen=5)  # recent good detections (ymin, cx, ymax): median kills one-frame outliers
+leg_obs_t = 0.0
+leg_last = None            # last (median ymin, median cx, max ymax) seen, kept after the ball vanishes
+leg_info = ""
+
+
+def leg_observe(r, now):
+    global leg_obs_t, leg_last
+    if r.has_target and r.n >= A.min_n and fill(r) >= 0.25:
+        leg_obs.append((r.ymin, r.cx, r.ymax))
+        leg_obs_t = now
+    elif leg_obs and now - leg_obs_t > 0.4:
+        leg_obs.clear()
+    if leg_obs:
+        ys = sorted(o[0] for o in leg_obs)
+        cs = sorted(o[1] for o in leg_obs)
+        leg_last = (ys[len(ys) // 2], cs[len(cs) // 2], max(o[2] for o in leg_obs))
+
+
+def leg_target(ymin):
+    """Ball cx that puts it in front of the next foot. The foot is a fixed distance off the centre
+    line, so in the image it moves outwards as the ball gets closer (ymin grows): straight line
+    from (aim-ymin, aim-cx) to (kick-ymin, aim-near)."""
+    a, n = (A.aim_cx_l, A.aim_near_l) if leg_next == "L" else (A.aim_cx_r, A.aim_near_r)
+    if A.kick_ymin <= A.aim_ymin:
+        return float(a)
+    k = clamp((ymin - A.aim_ymin) / float(A.kick_ymin - A.aim_ymin), 0.0, 1.2)
+    return a + (n - a) * k
+
+
+def leg_turn(err_px):
+    k = err_px / (W / 2)
+    return A.kp * (-k if A.flip_turn else k)
+
+
+def leg_reached(now):
+    """Approach: (vx, w, state) to keep walking, or None once close enough. Raises nothing;
+    sets leg_state = '' itself on timeout / ball gone."""
+    global leg_state, aim_since
+    if leg_obs:
+        ym, cx, _ = leg_last
+        if ym >= A.kick_ymin:
+            return None
+        wt = clamp(A.walk_trim + clamp(leg_turn(cx - leg_target(ym)), -A.walk_wmax, A.walk_wmax),
+                   -A.walk_wmax, A.walk_wmax)
+    else:
+        # ball gone: it slid out of the bottom of the frame -> it is at our feet
+        if leg_last and (leg_last[2] >= H - 6 or leg_last[0] >= A.kick_ymin - 40):
+            return None
+        if now - leg_obs_t > 0.6:
+            print("  approach: ball lost far from the feet -> line up again")
+            leg_state, aim_since = "", None
+            return "abort"
+        wt = A.walk_trim
+    if now - leg_t > A.kick_approach_max:
+        print(f"  approach: {A.kick_approach_max:.0f}s and ymin still {leg_last[0] if leg_last else '-'} "
+              f"< {A.kick_ymin} -> no kick, line up again")
+        leg_state, aim_since = "", None
+        return "abort"
+    return A.kick_approach_vx, wt, "walk-" + leg_next
+
+
+def leg_go_stop(now):
+    global leg_state, leg_t, leg_info
+    leg_state, leg_t = "stop", now
+    if leg_last:
+        ym, cx, _ = leg_last
+        leg_info = f"ymin={ym} cx={cx} target={leg_target(ym):.0f}"
+    else:
+        leg_info = "ball not seen"
+    return 0.0, 0.0, "stop-" + leg_next
 
 
 def leg_filter(vx, w, state, now, r):
-    """arrived -> turn in place until the ball sits in front of the next foot -> (optional: walk
-    straight kick_approach s without looking) -> W 0 0 until the ESP32 says OK IDLE -> K L/R ->
-    wait kick_wait (send PING) -> ball not in view: back up kick_leg_back s -> cool -> other foot."""
+    """arrived -> turn in place until the ball sits in front of the next foot -> walk on, steering
+    the ball onto that foot's line, until its top edge reaches kick-ymin (or it leaves the bottom
+    of the frame) -> W 0 0 until the ESP32 says OK IDLE -> K L/R -> wait kick_wait (send PING) ->
+    ball not in view: back up kick_leg_back s -> cool -> other foot."""
     global leg_next, leg_cmd, leg_state, leg_t, aim_since, last_seen_t
+    leg_observe(r, now)
     if leg_state == "walk":
-        # blind approach: the ball is (or will be) under the camera, so ignore lost/search
-        if now - leg_t < A.kick_approach:
-            return A.kick_approach_vx, 0.0, "walk-" + leg_next
-        leg_state, leg_t = "stop", now
-    if leg_state == "stop" and A.kick_approach > 0:
-        # after the blind walk there is nothing to look at: just wait for the gait to stop
+        res = leg_reached(now)
+        if res is None:
+            return leg_go_stop(now)
+        if res != "abort":
+            return res
+    if leg_state == "stop":
+        # waiting for the gait to finish its last step; a real reply says OK IDLE
         if (A.go and last_reply == "OK IDLE") or (not A.go and now - leg_t > 0.6):
             leg_cmd, leg_state, leg_t = "K " + leg_next, "kick", now
+            print(f"  >>> K {leg_next}: {leg_info}")
             return 0.0, 0.0, "KICK-" + leg_next
         return 0.0, 0.0, "stop-" + leg_next
     if leg_state == "kick":
@@ -362,39 +444,31 @@ def leg_filter(vx, w, state, now, r):
         leg_state = ""
     bw = r.xmax - r.xmin + 1 if r.has_target else 0
     need_w = A.kick_w or A.stop_w
-    if state != "arrived" or bw < need_w - A.stop_hyst:
-        if leg_state == "stop":
-            leg_state = ""
+    near = r.has_target and r.ymax >= H - 6          # cut off by the bottom edge: close, w unreliable
+    if state != "arrived" or (bw < need_w - A.stop_hyst and not near):
         aim_since = None
         return vx, w, state
-    target = A.aim_cx_l if leg_next == "L" else A.aim_cx_r
-    err_px = r.cx - target if r.has_target else 0
-    if leg_state == "stop":
-        # waiting for the gait to finish its last step; a real reply says OK IDLE
-        if (A.go and last_reply == "OK IDLE") or (not A.go and now - leg_t > 0.6):
-            leg_cmd, leg_state, leg_t = "K " + leg_next, "kick", now
-            return 0.0, 0.0, "KICK-" + leg_next
-        if abs(err_px) > 2 * A.kick_tol:
-            leg_state = ""                           # ball rolled off: line up again
-        return 0.0, 0.0, "stop-" + leg_next
+    ym, cx = (leg_last[0], leg_last[1]) if leg_obs else (r.ymin, r.cx)
+    err_px = cx - leg_target(ym)
     if abs(err_px) > A.kick_tol:
         aim_since = None
-        k = err_px / (W / 2)
-        if A.flip_turn:
-            k = -k
-        wt = clamp(A.kp * k, -A.wmax, A.wmax)
+        wt = clamp(leg_turn(err_px), -A.wmax, A.wmax)
         if abs(wt) < A.kick_turn_min:
             wt = A.kick_turn_min if wt > 0 else -A.kick_turn_min
         return 0.0, wt, "aim-" + leg_next
     if aim_since is None:
         aim_since = now
-    if now - aim_since >= A.kick_hold:
-        if A.kick_approach > 0:
-            aim_since, leg_state, leg_t = None, "walk", now
-            return A.kick_approach_vx, 0.0, "walk-" + leg_next
-        aim_since, leg_state, leg_t = None, "stop", now
-        return 0.0, 0.0, "stop-" + leg_next
-    return 0.0, 0.0, "aim-" + leg_next
+    if now - aim_since < A.kick_hold:
+        return 0.0, 0.0, "aim-" + leg_next
+    aim_since = None
+    if A.kick_ymin > 0 and ym < A.kick_ymin:
+        leg_state, leg_t = "walk", now
+        res = leg_reached(now)
+        if res is not None and res != "abort":
+            return res
+        if res == "abort":
+            return 0.0, 0.0, "aim-" + leg_next
+    return leg_go_stop(now)                          # already close (e.g. after a miss): no extra steps
 
 
 running = True
@@ -412,10 +486,11 @@ wr = csv.writer(out)
 wr.writerow(["t", "found", "n", "cx", "bbox_w", "ymin", "ymax", "fill", "state", "vx", "w", "sent", "reply", "frame_ms"])
 
 if A.kick_mode == "leg":
-    print(f"LEG KICK: first {A.kick_first}, ball cx target L={A.aim_cx_l} R={A.aim_cx_r} (+-{A.kick_tol}px), "
-          f"kick when bbox w >= {A.kick_w or A.stop_w}, "
-          + (f"then walk blind {A.kick_approach:.1f}s at vx {A.kick_approach_vx:.2f}" if A.kick_approach > 0
-             else "kick where lined up") + f", back {A.kick_leg_back:.1f}s if lost after")
+    print(f"LEG KICK: first {A.kick_first}, line up at bbox w >= {A.kick_w or A.stop_w}: cx L={A.aim_cx_l} R={A.aim_cx_r} "
+          f"(+-{A.kick_tol}px, at ymin {A.aim_ymin}); "
+          + (f"then walk vx {A.kick_approach_vx:.2f} (trim {A.walk_trim:+.2f}) until ymin >= {A.kick_ymin} "
+             f"(cx L={A.aim_near_l} R={A.aim_near_r}), max {A.kick_approach_max:.0f}s"
+             if A.kick_ymin > 0 else "kick where lined up") + f"; back {A.kick_leg_back:.1f}s if lost after")
 print("=" * 60)
 print("GO: sending W every %.0f ms" % (A.period * 1e3) if A.go else "DRY RUN: nothing moves (add --go)")
 print("Ctrl+C to stop")
