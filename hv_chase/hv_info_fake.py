@@ -108,7 +108,7 @@ def fake_stream(fps=10.0, realtime=True):
                 tel = {"ok": False, "t0": {}, "t0_age": None, "joints": {}, "j_age": {}} if old_fw else {
                     "ok": True,
                     "t0": {"eng": "1", "mode": "WALK" if vx else "IDLE", "lock": lock or "-", "bat": "11.08",
-                           "pct": "29", "max": str(hot), "warn": "60", "sit": "65"},
+                           "pct": "29", "max": str(hot), "warn": "60", "sit": "65", "gear": "F"},
                     "t0_age": 0.4,
                     "joints": {**{j: [f"{-85.0 - (5 if j == 1 else 0):.1f}", str(hot if j == 5 else 40)] for j in LIFT_IDS},
                                **{j: [f"{(12.3 if vx else 0.0):.1f}", "36" if j != 10 else "-"] for j in HIP_IDS}},

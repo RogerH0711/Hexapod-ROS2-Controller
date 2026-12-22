@@ -15,7 +15,9 @@ bool g_walking = false, g_stopping = false, g_web = false;
 float g_vx = 0, g_vy = 0, g_w = 0;
 float g_period = PERIOD_MS;
 float g_stroke = STROKE;
-float g_trim = 0, g_heading = 0;  // 直線修正，存在 NVS，begin() 讀回
+float g_trim = 0, g_heading = 0;  // 目前這一檔的直線修正
+int g_gear = GEAR_NORMAL;
+float g_gearTrim[2], g_gearHeading[2];  // 兩檔各自的直線修正（NVS: trim0/head0、trim1/head1）
 float g_phase = 0;       // 0..1；第 1/3/5 隻腳在前半擺動、第 2/4/6 隻在後半擺動
 float g_psi[NUM_LEGS];   // 每隻腳目前的髖角度
 float g_swingFrom[NUM_LEGS];
@@ -175,19 +177,62 @@ float stroke() { return g_stroke; }
 
 void begin() {
   Preferences p;
-  p.begin("gait", true);
-  g_trim = p.getFloat("trim", 0);
-  g_heading = p.getFloat("heading", 0);
+  p.begin("gait", false);
+  // 舊版只有一組 trim/heading（不分檔）。第一次開新版時兩檔都用出廠值（12/22 實測），
+  // 不沿用舊值：舊值是哪一檔量的不一定，猜錯會走歪。舊值印出來給人對照。
+  if (!p.isKey("trim0")) {
+    if (p.isKey("trim"))
+      Serial.printf("[步態] 舊版直線修正 %.3f / %.1f°，改成分檔：一般 %.2f / %.0f°、快 %.2f / %.0f°\n",
+                    p.getFloat("trim", 0), p.getFloat("heading", 0), GEAR_TRIM_DEFAULT[0], GEAR_HEADING_DEFAULT[0],
+                    GEAR_TRIM_DEFAULT[1], GEAR_HEADING_DEFAULT[1]);
+    for (int g = 0; g < 2; g++) {
+      char k1[8], k2[8];
+      snprintf(k1, sizeof k1, "trim%d", g);
+      snprintf(k2, sizeof k2, "head%d", g);
+      p.putFloat(k1, GEAR_TRIM_DEFAULT[g]);
+      p.putFloat(k2, GEAR_HEADING_DEFAULT[g]);
+    }
+  }
+  for (int g = 0; g < 2; g++) {
+    char k1[8], k2[8];
+    snprintf(k1, sizeof k1, "trim%d", g);
+    snprintf(k2, sizeof k2, "head%d", g);
+    g_gearTrim[g] = p.getFloat(k1, GEAR_TRIM_DEFAULT[g]);
+    g_gearHeading[g] = p.getFloat(k2, GEAR_HEADING_DEFAULT[g]);
+  }
+  int g = p.getUChar("gear", GEAR_NORMAL);
+  p.end();
+  setGear(g == GEAR_FAST ? GEAR_FAST : GEAR_NORMAL);
+}
+
+void setGear(int g) {
+  g = g == GEAR_FAST ? GEAR_FAST : GEAR_NORMAL;
+  g_gear = g;
+  g_period = GEAR_PERIOD_MS[g];
+  g_stroke = GEAR_STROKE[g];
+  g_trim = g_gearTrim[g];
+  g_heading = g_gearHeading[g];
+  Preferences p;
+  p.begin("gait", false);
+  if (p.getUChar("gear", 255) != g) p.putUChar("gear", g);  // 沒變就不寫，少磨 flash
   p.end();
 }
+
+int gear() { return g_gear; }
+const char *gearName(int g) { return g == GEAR_FAST ? "快" : "一般"; }
 
 void setTrim(float yaw, float heading) {
   g_trim = constrain(yaw, -0.5f, 0.5f);
   g_heading = constrain(heading, -45.0f, 45.0f);
+  g_gearTrim[g_gear] = g_trim;
+  g_gearHeading[g_gear] = g_heading;
+  char k1[8], k2[8];
+  snprintf(k1, sizeof k1, "trim%d", g_gear);
+  snprintf(k2, sizeof k2, "head%d", g_gear);
   Preferences p;
   p.begin("gait", false);
-  p.putFloat("trim", g_trim);
-  p.putFloat("heading", g_heading);
+  p.putFloat(k1, g_trim);
+  p.putFloat(k2, g_heading);
   p.end();
 }
 
