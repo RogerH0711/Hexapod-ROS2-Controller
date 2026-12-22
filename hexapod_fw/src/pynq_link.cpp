@@ -5,6 +5,13 @@
 #include "esp_rom_gpio.h"
 #include "soc/gpio_sig_map.h"
 
+#include "config.h"
+#include "gait.h"
+#include "motion.h"
+#include "pose.h"
+#include "safety.h"
+#include "show.h"
+
 namespace pynq {
 namespace {
 
@@ -50,12 +57,48 @@ void reply(const String &s) {
   if (got != (int)want || memcmp(back, line.c_str(), want) != 0) g_echoBad++;
 }
 
+// 鎖定中（過熱／電量過低）被擋下的指令，回固定的英文代碼，PYNQ 端才好判斷（中文原因 PYNQ 看不懂）
+String lockErr() {
+  if (!strcmp(safety::lockReason(), "過熱")) return "ERR LOCK HOT " + String(safety::maxTemp());
+  return "ERR LOCK BAT " + String(safety::batteryV(), 2);
+}
+
 String walk(float vx, float w) {
   String r = g_walk(vx, 0, w, true);
   if (r == "走路") return "OK WALK";
   if (r == "停著") return "OK IDLE";
   g_errs++;
+  if (safety::locked()) return lockErr();
   return "ERR " + r;
+}
+
+// T 0：整體狀態；T 1 / T 2：第 1–3 / 4–6 隻腳。分三段是因為 PYNQ 的 UART Lite 接收 FIFO 只有
+// 16 bytes、Python 輪詢讀，一行越短越不怕漏字；每段約 70 字元（115200 下約 6 ms）。
+// 只讀 safety 背景監控已經存好的值，不佔總線。
+//   T0 eng=1 mode=IDLE lock=- bat=11.08 pct=29 max=40 warn=60 sit=65
+//   T1 1:-90.0:40 2:-0.2:35 4:-85.0:41 3:0.0:36 5:... 6:...   （ID:角度:溫度，抬腿、髖交替；沒讀到是 -）
+String telemetry(int part) {
+  if (part == 0) {
+    const char *mode = show::busy() ? "SHOW" : gait::walking() ? "WALK" : (pose::busy() || motion::busy()) ? "BUSY" : "IDLE";
+    const char *lock = !safety::locked() ? "-" : !strcmp(safety::lockReason(), "過熱") ? "HOT" : "BAT";
+    uint8_t warn, sit;
+    safety::thresholds(warn, sit);
+    return String("T0 eng=") + (motion::engaged() ? 1 : 0) + " mode=" + mode + " lock=" + lock +
+           " bat=" + String(safety::batteryV(), 2) + " pct=" + safety::batteryPct() + " max=" + safety::maxTemp() +
+           " warn=" + warn + " sit=" + sit;
+  }
+  String r = "T" + String(part);
+  for (int leg = (part - 1) * 3; leg < part * 3; leg++) {
+    for (int k = 0; k < 2; k++) {
+      int j = k == 0 ? leg : NUM_LEGS + leg;  // 0..5 抬腿、6..11 髖
+      const JointCfg &c = motion::joint(j);
+      int16_t p;
+      r += " " + String(c.id) + ":" + (safety::pos(j, p) ? String(motion::posToDeg(c, p), 1) : String("-")) + ":";
+      uint8_t t = safety::temp(j);
+      r += t ? String(t) : String("-");
+    }
+  }
+  return r;
 }
 
 void handle(char *line) {
@@ -86,7 +129,15 @@ void handle(char *line) {
       reply("OK KICK");
     } else {
       g_errs++;
-      reply("ERR " + msg);
+      reply(safety::locked() ? lockErr() : "ERR " + msg);
+    }
+  } else if (!strcmp(argv[0], "T")) {
+    int part = argc >= 2 ? atoi(argv[1]) : 0;
+    if (part < 0 || part > 2) {
+      g_errs++;
+      reply("ERR ARGS");
+    } else {
+      reply(telemetry(part));
     }
   } else if (!strcmp(argv[0], "BUSY")) {
     reply(g_busy() ? "OK BUSY" : "OK IDLE");

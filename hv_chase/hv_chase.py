@@ -49,6 +49,8 @@ ap.add_argument("--show", action="store_true",
                 help="Jupyter (%%run): live camera view with bbox / state / target lines, updated in place; fewer text lines")
 ap.add_argument("--show-ms", type=int, default=300, help="--show: update the picture at most this often (ms)")
 ap.add_argument("--show-scale", type=float, default=0.75, help="--show: picture size (1 = 640x360)")
+ap.add_argument("--no-tel", action="store_true", help="do not ask the ESP32 for status (T 0/1/2)")
+ap.add_argument("--tel-every", type=int, default=2, help="ask one status part (T 0, T 1, T 2 in turn) every N W periods")
 ap.add_argument("--max-sec", type=float, default=0, help="stop after this many seconds (0 = until Ctrl+C)")
 ap.add_argument("--kick", action="store_true", help="when arrived and centred, charge forward to push the ball, then chase again")
 ap.add_argument("--kick-vx", type=float, default=1.0, help="forward speed of the charge")
@@ -503,6 +505,67 @@ def leg_filter(vx, w, state, now, r):
     return leg_go_stop(now)                          # already close (e.g. after a miss): no extra steps
 
 
+# ------------------------------------------------------------------ ESP32 status (T 0/1/2) and safety lock
+# Needs hexapod_fw with the T command; older firmware answers ERR UNKNOWN -> we stop asking and show "-".
+tel = {"ok": None, "fails": 0, "t0": {}, "t0_t": 0.0, "joints": {}, "j_t": {}, "part": 0, "n": 0}
+LIFT_IDS = [1, 4, 5, 7, 9, 11]            # = config.h (leg 1..6); only used to lay out the table
+HIP_IDS = [2, 3, 6, 8, 10, 12]
+lock = ""                                 # "HOT" / "BAT" while the ESP32 is locked: no W (except 0 0) and no K
+
+
+def tel_parse(rep_, now):
+    if rep_.startswith("T0 "):
+        tel["t0"] = dict(kv.split("=", 1) for kv in rep_.split()[1:] if "=" in kv)
+        tel["t0_t"] = now
+        return True
+    if rep_.startswith(("T1 ", "T2 ")):
+        for tok in rep_.split()[1:]:
+            parts = tok.split(":")
+            if len(parts) == 3 and parts[0].isdigit():
+                tel["joints"][int(parts[0])] = (parts[1], parts[2])
+                tel["j_t"][int(parts[0])] = now
+        return True
+    return False
+
+
+def tel_poll(now):
+    """Ask for one part. Returns the reply (or "")."""
+    if A.no_tel or tel["ok"] is False:
+        return ""
+    part = tel["part"]
+    _, rep_ = transact(f"T {part}")
+    if tel_parse(rep_, now):
+        tel["ok"], tel["fails"] = True, 0
+        tel["part"] = (part + 1) % 3
+    else:
+        tel["fails"] += 1
+        if tel["ok"] is None and tel["fails"] >= 2:
+            tel["ok"] = False
+            print(f"  ESP32 has no status command (T -> {rep_!r}); showing '-' (flash the newer hexapod_fw for it)")
+    return rep_
+
+
+def lock_check(rep_, now):
+    """Latch the lock from an ERR reply (new: ERR LOCK HOT/BAT, old firmware: Chinese text) or from T0;
+    clear it only when T0 says lock=-."""
+    global lock
+    new = lock
+    if rep_.startswith("ERR LOCK HOT") or ("過熱" in rep_):
+        new = "HOT"
+    elif rep_.startswith("ERR LOCK BAT") or ("電量過低" in rep_):
+        new = "BAT"
+    elif rep_.startswith("T0 "):
+        lk = tel["t0"].get("lock", "-")
+        new = "" if lk == "-" else lk
+    if new != lock:
+        if new:
+            print(f"  !!! ESP32 locked ({'overheat' if new == 'HOT' else 'battery low'}): "
+                  f"no more walking / kicking, sending W 0 0 only (max temp {tel['t0'].get('max', '?')} C)")
+        else:
+            print("  ESP32 lock cleared: carrying on")
+        lock = new
+
+
 # ------------------------------------------------------------------ --show (Jupyter live view)
 show_h = None              # IPython display handle, updated in place
 show_fail = 0
@@ -518,12 +581,72 @@ STATE_COL = {"chase": (0, 200, 0), "turn": (0, 200, 200), "arrived": (255, 160, 
              "search": (200, 0, 200), "BACK": (0, 128, 255)}
 
 
+PANEL_W = 330
+
+
+def temp_col(t, warn):
+    if t is None:
+        return (160, 160, 160)
+    if t >= warn:
+        return (0, 0, 255)                # red: at / over the lock threshold
+    if t >= warn - 8:
+        return (0, 165, 255)              # orange: getting close
+    return (0, 220, 0)
+
+
+def status_panel(now):
+    """ESP32 status like the phone page: load / mode / lock, 6 legs x (lift, hip) angle + temp,
+    battery, max temp. '-' when there is no (fresh) data."""
+    p = np.zeros((H, PANEL_W, 3), np.uint8)
+    fnt, white, grey = cv2.FONT_HERSHEY_SIMPLEX, (255, 255, 255), (160, 160, 160)
+    t0 = tel["t0"] if now - tel["t0_t"] < 5.0 else {}
+    warn = int(t0.get("warn", 60)) if t0.get("warn", "").isdigit() else 60
+    mx = int(t0["max"]) if t0.get("max", "").isdigit() and int(t0["max"]) > 0 else None
+    if lock or t0.get("lock", "-") != "-":
+        lk = lock or t0.get("lock")
+        cv2.rectangle(p, (0, 0), (PANEL_W - 1, 34), (0, 0, 200), -1)
+        cv2.putText(p, "OVERHEAT - STOPPED" if lk == "HOT" else "BATTERY LOW - STOPPED", (8, 24), fnt, 0.6, white, 2)
+    elif mx is not None and mx >= warn - 8:
+        cv2.rectangle(p, (0, 0), (PANEL_W - 1, 34), (0, 120, 255), -1)
+        cv2.putText(p, f"HOT {mx} C (lock at {warn})", (8, 24), fnt, 0.6, white, 2)
+    else:
+        cv2.putText(p, "ESP32 status" if t0 else "ESP32 status: -", (8, 24), fnt, 0.6, white, 1)
+    eng = {"1": "ON", "0": "OFF"}.get(t0.get("eng"), "-")
+    cv2.putText(p, f"load {eng}   mode {t0.get('mode', '-')}   lock {t0.get('lock', '-')}", (8, 56), fnt, 0.45, white, 1)
+    bat = t0.get("bat", "-")
+    try:
+        batv = float(bat)
+        bat_s = f"{batv:.2f} V ({t0.get('pct', '?')}%)" if batv > 0 else "-"
+        bcol = (0, 0, 255) if 0 < batv < 10.5 else white
+    except ValueError:
+        bat_s, bcol = "-", white
+    cv2.putText(p, f"battery {bat_s}", (8, 78), fnt, 0.45, bcol, 1)
+    cv2.putText(p, f"max temp {mx if mx is not None else '-'} C", (180, 78), fnt, 0.45, temp_col(mx, warn), 1)
+    for txt, x in (("leg", 6), ("lift id", 44), ("deg", 92), ("C", 148), ("hip id", 186), ("deg", 232), ("C", 288)):
+        cv2.putText(p, txt, (x, 104), fnt, 0.4, grey, 1)
+    for i in range(6):
+        y = 128 + i * 26
+        cv2.putText(p, str(i + 1), (12, y), fnt, 0.5, white, 1)
+        for k, jid in enumerate((LIFT_IDS[i], HIP_IDS[i])):
+            x = 52 + k * 140
+            deg, tc = tel["joints"].get(jid, ("-", "-")) if now - tel["j_t"].get(jid, 0) < 6.0 else ("-", "-")
+            tv = int(tc) if tc.isdigit() else None
+            cv2.putText(p, f"{jid:2d}", (x, y), fnt, 0.45, grey, 1)
+            cv2.putText(p, f"{deg:>6s}", (x + 22, y), fnt, 0.45, white, 1)
+            cv2.putText(p, f"{tc:>3s}", (x + 90, y), fnt, 0.45, temp_col(tv, warn), 1)
+    note = "" if tel["ok"] is not False else "(firmware has no T command)"
+    if A.no_tel:
+        note = "(--no-tel)"
+    cv2.putText(p, note, (8, H - 12), fnt, 0.4, grey, 1)
+    return p
+
+
 def show_frame(f, r, state, sent, reply, fps, t):
     """Draw the overlay and push it to the notebook. Never raises: three failures turn --show off."""
     global show_h, show_fail
     try:
         img = f.copy()
-        col = STATE_COL.get(state, (0, 0, 255) if state.startswith(("KICK", "stop")) else (0, 255, 255))
+        col = STATE_COL.get(state, (0, 0, 255) if state.startswith(("KICK", "stop", "LOCK")) else (0, 255, 255))
         if A.kick_mode == "leg":
             if A.kick_ymin > 0:
                 cv2.line(img, (0, A.kick_ymin), (W - 1, A.kick_ymin), (0, 0, 255), 1)
@@ -548,6 +671,7 @@ def show_frame(f, r, state, sent, reply, fps, t):
         cv2.putText(img, f"{t:6.1f}s  {fps:4.1f} fps  {info}", (6, H - 26), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
         cv2.putText(img, f"sent: {sent or '-'}   ESP32: {reply or ('-' if A.go else 'dry run')}", (6, H - 8),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        img = np.hstack([img, status_panel(time.time())])
         if A.show_scale != 1.0:
             img = cv2.resize(img, None, fx=A.show_scale, fy=A.show_scale, interpolation=cv2.INTER_AREA)
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
@@ -597,6 +721,7 @@ last_show = last_print = 0.0
 last_printed_state = ""
 fps, fps_t, fps_n = 0.0, t0, 0
 last_sent = ""
+n_periods = 0
 try:
     while running:
         tf = time.time()
@@ -614,6 +739,9 @@ try:
             vx, w, state = leg_filter(vx, w, state, now, r)
         elif A.kick:
             vx, w, state = kick_filter(vx, w, state, now, r)
+        if lock:                                        # ESP32 locked: stand still, no kicks
+            vx, w, state = 0.0, 0.0, "LOCK-" + lock
+            leg_cmd, leg_state, aim_since = None, "", None
         sent, reply = "", ""
         if leg_cmd or now - last_send >= A.period:
             last_send = now
@@ -632,6 +760,12 @@ try:
                 if reply != last_reply and not reply.startswith("OK"):
                     print("  ESP32:", reply or "(no reply)")
                 last_reply = reply
+                lock_check(reply, now)
+            n_periods += 1
+            if not leg_cmd and n_periods % max(1, A.tel_every) == 0 and not sent.startswith("K "):
+                trep = tel_poll(now)
+                if trep:
+                    lock_check(trep, now)
             last_sent = sent
             bw = r.xmax - r.xmin + 1 if r.has_target else 0
             if not A.show or state != last_printed_state or now - last_print >= 2.0:

@@ -150,10 +150,12 @@ legacy/              v1 的 ROS 2 步態控制程式
 | 指令 | 回覆 | 說明 |
 |---|---|---|
 | `PING` | `PONG` | 確認通道 |
-| `W vx w` | `OK WALK` / `OK IDLE` / `ERR …` | 前進與轉向，各 -1～1；過熱、還沒站好時回 `ERR` |
+| `W vx w` | `OK WALK` / `OK IDLE` / `ERR …` | 前進與轉向，各 -1～1；還沒站好時回 `ERR …`，過熱／電量過低鎖定時回 `ERR LOCK HOT <°C>` / `ERR LOCK BAT <V>` |
 | `STOP` | `OK …` | 停步 |
 | `K L` / `K R` | `OK KICK` / `ERR …` | 左前／右前腳踢球（要停著、站好） |
 | `BUSY` | `OK BUSY` / `OK IDLE` | 踢球或表演是否還在做 |
+| `T 0` | `T0 eng=1 mode=IDLE lock=- bat=11.08 pct=29 max=40 warn=60 sit=65` | 整體狀態（給 PYNQ 畫面） |
+| `T 1` / `T 2` | `T1 1:-90.0:40 2:-0.2:35 …` | 第 1–3／4–6 隻腳每顆馬達 `ID:角度:溫度`，沒讀到是 `-` |
 | `STATS` | 計數 | 收到的行數、走路指令數、錯誤數 |
 
 GPIO1 同時也是 USB 序列埠的 TX，所以通道開著時 USB 看不到輸出（但還收得到指令）；用 USB 輸入 `link off` 恢復。
