@@ -11,9 +11,9 @@
 |---|---|---|
 | **v2（目前）** | 所有控制都在 ESP32 上執行，不需要電腦、Raspberry Pi 或 ROS 2 | 手機連上機器人的 Wi-Fi，用網頁上的類比搖桿遙控 |
 | **v2 + PYNQ 追球** | PYNQ-Z2 用 FPGA 找球，經單線 UART 指揮 ESP32 走路 | 全自動：找球、追球、踢球 |
-| **v1** | ROS 2 上位機 + ESP32，國立成功大學 114-1「數位電路導論」期末專題**第一名** | 電腦鍵盤 |
+| **v1** | ROS 2 上位機 + ESP32，大學課程期末專題**第一名** | 電腦鍵盤 |
 
-v1 的程式放在 [`legacy/`](legacy/)，說明請見下方的 [v1 章節](#v1ros-2-版本114-1-數位電路導論期末專題)。
+v1 的程式放在 [`legacy/`](legacy/)，說明請見下方的 [v1 章節](#v1ros-2-版本課程期末專題)。
 
 ---
 
@@ -184,11 +184,11 @@ python3 hv_chase.py --go --vx 1.0 --vx-min 0.6 --kick-mode leg --aim-cx-l 250 --
 
 ---
 
-<a id="v1ros-2-版本114-1-數位電路導論期末專題"></a>
+<a id="v1ros-2-版本課程期末專題"></a>
 
-## 🏆 v1：ROS 2 版本（114-1「數位電路導論」期末專題）
+## 🏆 v1：ROS 2 版本（課程期末專題）
 
-> 本專案為國立成功大學114-1「數位電路導論」課程期末專題第一名作品。
+> 本專案為大學課程期末專題第一名作品。
 > 透過整合 ROS 2 框架與 ESP32 微控制器，實現 12 自由度（12-DOF）六足機器人的低延遲步態控制與即時運動學解算，展現軟硬體協同設計 (Hardware-Software Co-design) 之系統架構能力。
 
 ### 🎥 System Demonstration (動態展示)
@@ -315,7 +315,7 @@ python3 legacy/run_publisher_final.py
 
 本專案為 6 人團隊協作成果，感謝所有成員的專業分工與投入，讓這個六足機器人得以從理論走向實體。以下為團隊成員與職責劃分：
 
-* **[謝〇祐]** ([@RogerH0711](https://github.com/RogerH0711)) - **Project Lead & System Integrator (專案組長與系統整合)**
+* **Roger** ([@RogerH0711](https://github.com/RogerH0711)) - **Project Lead & System Integrator (專案組長與系統整合)**
   * 統籌六人團隊分工、開發進度與系統架構規劃。
   * 建置主機端 ROS 2 開發環境與 workspace 編譯，參與機構組裝。
   * 負責上位機操作與全機軟硬體之最終系統整合、失效分析與防護措施導入。
